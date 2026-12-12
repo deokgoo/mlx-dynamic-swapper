@@ -14,11 +14,10 @@ pub fn build_workflow(
     input_dir: &Path,
 ) -> Result<Value, String> {
     if action == "t2i" || action == "generate" {
-        let template_path = workflows_dir.join("qwen_image_2_1_t2i.json");
-        let content = std::fs::read_to_string(&template_path)
-            .map_err(|e| format!("Failed to read t2i workflow template {:?}: {}", template_path, e))?;
-        let mut wf: Value = serde_json::from_str(&content)
-            .map_err(|e| format!("Invalid JSON in t2i template: {}", e))?;
+        let model = params
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen");
 
         let prompt = params
             .get("prompt")
@@ -32,8 +31,46 @@ pub fn build_workflow(
             .get("seed")
             .and_then(|v| v.as_i64())
             .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
-        let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
         let resolution = params.get("resolution").and_then(|v| v.as_i64()).unwrap_or(1024);
+
+        if model == "chroma" {
+            let template_path = workflows_dir.join("chroma_t2i.json");
+            let content = std::fs::read_to_string(&template_path)
+                .map_err(|e| format!("Failed to read chroma t2i workflow template {:?}: {}", template_path, e))?;
+            let mut wf: Value = serde_json::from_str(&content)
+                .map_err(|e| format!("Invalid JSON in chroma t2i template: {}", e))?;
+            let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(26);
+            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(3.8);
+
+            // 노드 5: 프롬프트, 노드 6: 네거티브, 노드 7: 해상도, 노드 9: CFG, 노드 11: 스텝, 노드 12: 시드
+            if let Some(node5) = wf.get_mut("5").and_then(|v| v.get_mut("inputs")) {
+                node5["text"] = json!(prompt);
+            }
+            if let Some(node6) = wf.get_mut("6").and_then(|v| v.get_mut("inputs")) {
+                node6["text"] = json!(neg_prompt);
+            }
+            if let Some(node7) = wf.get_mut("7").and_then(|v| v.get_mut("inputs")) {
+                node7["width"] = json!(resolution);
+                node7["height"] = json!(resolution);
+            }
+            if let Some(node9) = wf.get_mut("9").and_then(|v| v.get_mut("inputs")) {
+                node9["cfg"] = json!(cfg);
+            }
+            if let Some(node11) = wf.get_mut("11").and_then(|v| v.get_mut("inputs")) {
+                node11["steps"] = json!(steps);
+            }
+            if let Some(node12) = wf.get_mut("12").and_then(|v| v.get_mut("inputs")) {
+                node12["noise_seed"] = json!(seed);
+            }
+            return Ok(wf);
+        }
+
+        let template_path = workflows_dir.join("qwen_image_2_1_t2i.json");
+        let content = std::fs::read_to_string(&template_path)
+            .map_err(|e| format!("Failed to read t2i workflow template {:?}: {}", template_path, e))?;
+        let mut wf: Value = serde_json::from_str(&content)
+            .map_err(|e| format!("Invalid JSON in t2i template: {}", e))?;
+        let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
 
         if let Some(node5) = wf.get_mut("5").and_then(|v| v.get_mut("inputs")) {
             node5["prompt"] = json!(prompt);
@@ -46,7 +83,17 @@ pub fn build_workflow(
         }
         Ok(wf)
     } else if action == "edit" || action == "i2i" {
-        let template_path = workflows_dir.join("qwen_image_2_1_edit.json");
+        let model = params
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen");
+
+        let template_name = if model == "2511" {
+            "qwen_image_edit_2511.json"
+        } else {
+            "qwen_image_2_1_edit.json"
+        };
+        let template_path = workflows_dir.join(template_name);
         let content = std::fs::read_to_string(&template_path)
             .map_err(|e| format!("Failed to read edit workflow template {:?}: {}", template_path, e))?;
         let mut wf: Value = serde_json::from_str(&content)
@@ -69,6 +116,35 @@ pub fn build_workflow(
             let _ = std::fs::copy(&image_path, &dest_path);
         }
 
+        let seed = params
+            .get("seed")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
+
+        if model == "2511" {
+            // 2511: 노드 4 이미지, 노드 9 프롬프트(포지티브), 노드 13 시드/스텝/CFG
+            let prompt = params
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("In Picture 1, edit the image according to prompt")
+                .to_string();
+            let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(40);
+            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.0);
+
+            if let Some(node4) = wf.get_mut("4").and_then(|v| v.get_mut("inputs")) {
+                node4["image"] = json!(file_name);
+            }
+            if let Some(node9) = wf.get_mut("9").and_then(|v| v.get_mut("inputs")) {
+                node9["prompt"] = json!(prompt);
+            }
+            if let Some(node13) = wf.get_mut("13").and_then(|v| v.get_mut("inputs")) {
+                node13["seed"] = json!(seed);
+                node13["steps"] = json!(steps);
+                node13["cfg"] = json!(cfg);
+            }
+            return Ok(wf);
+        }
+
         let mut prompt = params
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -82,10 +158,6 @@ pub fn build_workflow(
             .get("negative_prompt")
             .and_then(|v| v.as_str())
             .unwrap_or("blurry, ugly, distorted, noisy, artifacts");
-        let seed = params
-            .get("seed")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
         let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
 
         if let Some(node4) = wf.get_mut("4").and_then(|v| v.get_mut("inputs")) {
