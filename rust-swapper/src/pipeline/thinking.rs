@@ -34,15 +34,7 @@ impl PayloadFilter for ThinkingNormalizerFilter {
         let is_recovery_nudge = obj.get("messages")
             .and_then(|m| m.as_array())
             .and_then(|arr| arr.last())
-            .map(|last_msg| {
-                let role = last_msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                let content = last_msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                role == "user" && (
-                    content.contains("추론이 완료되었습니다")
-                    || content.contains("최종 답변 본문을 명확하게 작성")
-                    || content.contains("_empty_recovery_synthetic")
-                )
-            })
+            .map(super::is_recovery_nudge_message)
             .unwrap_or(false);
 
         if is_recovery_nudge {
@@ -89,22 +81,24 @@ impl PayloadFilter for ThinkingNormalizerFilter {
             chat_template_kwargs.remove("reasoning_effort");
             obj.remove("reasoning_effort");
             info!(target: "pipeline", "🧠 [ThinkingNormalizer] Thinking OFF explicitly requested");
-        } else if matches!(effort_lower.as_str(), "low" | "medium" | "high" | "minimal" | "extended" | "xhigh" | "max" | "ultra") {
+        } else if matches!(effort_lower.as_str(), "low" | "medium" | "moderate" | "high" | "minimal" | "extended" | "xhigh" | "max" | "ultra") {
             chat_template_kwargs.insert("enable_thinking".to_string(), json!(true));
+            // Qwen4 공식 지원 4단계: xhigh / high / low / off (medium 미지원 → oMLX의 high 자동승격 방지 위해 low로 정규화)
             let normalized = match effort_lower.as_str() {
-                "minimal" | "low" => "low",
+                "minimal" | "low" | "medium" | "moderate" => "low",
+                "high" | "extended" => "high",
                 "xhigh" | "max" | "ultra" => "xhigh",
-                _ => "medium",
+                _ => "low",
             };
             chat_template_kwargs.insert("reasoning_effort".to_string(), json!(normalized));
             obj.insert("reasoning_effort".to_string(), json!(normalized));
-            info!(target: "pipeline", "🧠 [ThinkingNormalizer] Thinking BALANCED (Client effort='{}' -> normalized='{}')", raw_effort, normalized);
+            info!(target: "pipeline", "🧠 [ThinkingNormalizer] Thinking NORMALIZED (Client effort='{}' -> qwen4='{}')", raw_effort, normalized);
         } else {
-            // [기본값] 별도 지정 없으면 medium (약 150~300 토큰 CoT 후 즉답)
+            // [기본값] Qwen4 네이티브 지원값인 low (medium 전달 시 oMLX가 high로 자동승격하는 현상 방지)
             chat_template_kwargs.insert("enable_thinking".to_string(), json!(true));
-            chat_template_kwargs.insert("reasoning_effort".to_string(), json!("medium"));
-            obj.insert("reasoning_effort".to_string(), json!("medium"));
-            info!(target: "pipeline", "🧠 [ThinkingNormalizer] Thinking BALANCED (Default fallback -> reasoning_effort='medium')");
+            chat_template_kwargs.insert("reasoning_effort".to_string(), json!("low"));
+            obj.insert("reasoning_effort".to_string(), json!("low"));
+            info!(target: "pipeline", "🧠 [ThinkingNormalizer] Thinking DEFAULT (Default fallback -> qwen4='low')");
         }
 
         obj.insert("chat_template_kwargs".to_string(), Value::Object(chat_template_kwargs));
@@ -140,6 +134,71 @@ mod tests {
     }
 
     #[test]
+    fn test_thinking_normalizer_english_codex_recovery_nudge() {
+        let filter = ThinkingNormalizerFilter;
+        let mut ctx = PipelineContext::new("qwen");
+
+        let mut payload = json!({
+            "model": "any",
+            "reasoning_effort": "medium",
+            "messages": [
+                {"role": "user", "content": "질문\n\n[System: Your previous response contained only internal reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce your final answer as plain text now (or make the tool call you were planning).]"}
+            ]
+        });
+
+        filter.apply(&mut ctx, &mut payload).unwrap();
+
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(payload.get("reasoning_effort").is_none());
+        assert!(ctx.modified_layers.contains(&"ThinkingNormalizer"));
+    }
+
+    #[test]
+    fn test_thinking_normalizer_english_tool_recovery_nudge() {
+        let filter = ThinkingNormalizerFilter;
+        let mut ctx = PipelineContext::new("qwen");
+
+        let mut payload = json!({
+            "model": "any",
+            "reasoning_effort": "medium",
+            "messages": [
+                {"role": "tool", "content": "Tool output\n\nYou just executed tool calls but returned an empty response. Please process the tool results above and continue with the task."}
+            ]
+        });
+
+        filter.apply(&mut ctx, &mut payload).unwrap();
+
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(payload.get("reasoning_effort").is_none());
+        assert!(ctx.modified_layers.contains(&"ThinkingNormalizer"));
+    }
+
+    #[test]
+    fn test_thinking_normalizer_content_array_recovery_nudge() {
+        let filter = ThinkingNormalizerFilter;
+        let mut ctx = PipelineContext::new("qwen");
+
+        let mut payload = json!({
+            "model": "any",
+            "reasoning_effort": "medium",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Do not keep thinking. Produce your final answer"}
+                    ]
+                }
+            ]
+        });
+
+        filter.apply(&mut ctx, &mut payload).unwrap();
+
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(payload.get("reasoning_effort").is_none());
+        assert!(ctx.modified_layers.contains(&"ThinkingNormalizer"));
+    }
+
+    #[test]
     fn test_thinking_normalizer_explicit_chat_template_kwargs_off() {
         let filter = ThinkingNormalizerFilter;
         let mut ctx = PipelineContext::new("qwen");
@@ -158,5 +217,29 @@ mod tests {
 
         assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
         assert!(payload.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn test_thinking_normalizer_qwen4_native_tiers() {
+        let filter = ThinkingNormalizerFilter;
+
+        for (input, expected) in [
+            (None, "low"),
+            (Some("medium"), "low"),
+            (Some("low"), "low"),
+            (Some("high"), "high"),
+            (Some("xhigh"), "xhigh"),
+            (Some("max"), "xhigh"),
+        ] {
+            let mut ctx = PipelineContext::new("Qwen4-35B-A3B-oQ4e-mtp");
+            let mut payload = match input {
+                Some(eff) => json!({"model": "qwen4-35b-a3b", "reasoning_effort": eff, "messages": [{"role": "user", "content": "hi"}]}),
+                None => json!({"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}),
+            };
+            filter.apply(&mut ctx, &mut payload).unwrap();
+            assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(payload["chat_template_kwargs"]["reasoning_effort"], expected);
+            assert_eq!(payload["reasoning_effort"], expected);
+        }
     }
 }

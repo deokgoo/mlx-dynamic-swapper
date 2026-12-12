@@ -25,6 +25,7 @@ toml = "0.8"
 futures-util = "0.3"
 tokio-stream = "0.1"
 http-body-util = "0.1"
+bytes = "1"
 
 # POSIX 프로세스 시그널 및 프로세스 그룹 제어 (Python의 os.killpg 역할)
 nix = { version = "0.29", features = ["signal", "process"] }

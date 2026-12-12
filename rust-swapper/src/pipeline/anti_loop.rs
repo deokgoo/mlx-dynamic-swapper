@@ -14,6 +14,10 @@ impl PayloadFilter for AntiLoopGuardFilter {
         "AntiLoopGuard"
     }
 
+    fn is_enabled(&self, ctx: &PipelineContext, _payload: &Value) -> bool {
+        !ctx.is_compaction
+    }
+
     fn apply(&self, ctx: &mut PipelineContext, payload: &mut Value) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let obj = match payload.as_object_mut() {
             Some(o) => o,
@@ -34,17 +38,10 @@ impl PayloadFilter for AntiLoopGuardFilter {
                 .and_then(|m| m.get("role"))
                 .and_then(|r| r.as_str())
                 .unwrap_or("");
-            let last_content = last_msg
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-
             // Agent 복구 넛지 턴 감지 (추론 완료 후 본문 작성 요청)
-            let is_recovery_nudge = last_role == "user" && (
-                last_content.contains("추론이 완료되었습니다")
-                || last_content.contains("최종 답변 본문을 명확하게 작성")
-                || last_content.contains("_empty_recovery_synthetic")
-            );
+            let is_recovery_nudge = last_msg
+                .map(super::is_recovery_nudge_message)
+                .unwrap_or(false);
 
             // 1. 중복 도구 호출(Duplicate Tool Calls) 루프 감지:
             // 도구 실행 직후(last_role == "tool")이며 복구 넛지가 아닐 때만 평가

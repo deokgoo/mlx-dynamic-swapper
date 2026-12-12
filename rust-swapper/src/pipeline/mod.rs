@@ -5,6 +5,7 @@
 pub mod anti_loop;
 pub mod compaction;
 pub mod model_route;
+pub mod response_scrub;
 pub mod thinking;
 pub mod tool_guard;
 
@@ -16,6 +17,41 @@ pub use compaction::CompactionInterceptorFilter;
 pub use model_route::ModelRouteFilter;
 pub use thinking::ThinkingNormalizerFilter;
 pub use tool_guard::UniversalToolGuardFilter;
+
+/// AI Agent의 빈 응답/추론 복구 넛지(Recovery Nudge) 메시지인지 확인하는 헬퍼 함수
+pub fn is_recovery_nudge_message(msg: &Value) -> bool {
+    let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    if role != "user" && role != "tool" {
+        return false;
+    }
+
+    let check_text = |text: &str| -> bool {
+        text.contains("추론이 완료되었습니다")
+            || text.contains("최종 답변 본문을 명확하게 작성")
+            || text.contains("_empty_recovery_synthetic")
+            || text.contains("only internal reasoning and never produced a visible answer")
+            || text.contains("Do not keep thinking")
+            || text.contains("returned an empty response")
+            || text.contains("Please process the tool results above and continue")
+    };
+
+    if let Some(content) = msg.get("content") {
+        if let Some(s) = content.as_str() {
+            if check_text(s) {
+                return true;
+            }
+        } else if let Some(arr) = content.as_array() {
+            for item in arr {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    if check_text(text) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// 파이프라인 실행 중 각 레이어 간에 공유되는 컨텍스트
 #[derive(Debug, Clone)]
@@ -119,9 +155,9 @@ mod tests {
         process_chat_payload(&mut data, "/path/to/target/model");
 
         assert_eq!(data["model"], "/path/to/target/model");
-        assert_eq!(data["reasoning_effort"], "medium");
+        assert_eq!(data["reasoning_effort"], "high");
         assert_eq!(data["chat_template_kwargs"]["enable_thinking"], true);
-        assert_eq!(data["chat_template_kwargs"]["reasoning_effort"], "medium");
+        assert_eq!(data["chat_template_kwargs"]["reasoning_effort"], "high");
     }
 
     #[test]
