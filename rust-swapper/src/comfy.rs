@@ -83,17 +83,7 @@ pub fn build_workflow(
         }
         Ok(wf)
     } else if action == "edit" || action == "i2i" {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen");
-
-        let template_name = if model == "2511" {
-            "qwen_image_edit_2511.json"
-        } else {
-            "qwen_image_2_1_edit.json"
-        };
-        let template_path = workflows_dir.join(template_name);
+        let template_path = workflows_dir.join("qwen_image_2_1_edit.json");
         let content = std::fs::read_to_string(&template_path)
             .map_err(|e| format!("Failed to read edit workflow template {:?}: {}", template_path, e))?;
         let mut wf: Value = serde_json::from_str(&content)
@@ -120,30 +110,6 @@ pub fn build_workflow(
             .get("seed")
             .and_then(|v| v.as_i64())
             .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
-
-        if model == "2511" {
-            // 2511: 노드 4 이미지, 노드 9 프롬프트(포지티브), 노드 13 시드/스텝/CFG
-            let prompt = params
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .unwrap_or("In Picture 1, edit the image according to prompt")
-                .to_string();
-            let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(40);
-            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.0);
-
-            if let Some(node4) = wf.get_mut("4").and_then(|v| v.get_mut("inputs")) {
-                node4["image"] = json!(file_name);
-            }
-            if let Some(node9) = wf.get_mut("9").and_then(|v| v.get_mut("inputs")) {
-                node9["prompt"] = json!(prompt);
-            }
-            if let Some(node13) = wf.get_mut("13").and_then(|v| v.get_mut("inputs")) {
-                node13["seed"] = json!(seed);
-                node13["steps"] = json!(steps);
-                node13["cfg"] = json!(cfg);
-            }
-            return Ok(wf);
-        }
 
         let mut prompt = params
             .get("prompt")

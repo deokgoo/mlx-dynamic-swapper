@@ -87,7 +87,7 @@ def main():
     p_edit.add_argument("--negative-prompt", "-n", default="blurry, ugly, distorted, noisy, artifacts", help="Negative prompt")
     p_edit.add_argument("--seed", type=int, default=None, help="Random seed")
     p_edit.add_argument("--steps", type=int, default=14, help="Sampling steps")
-    p_edit.add_argument("--model", "-m", default=None, help="Optional model variant (e.g. qwen, 2511)")
+    p_edit.add_argument("--model", "-m", default=None, help="Optional model variant (e.g. qwen)")
     p_edit.add_argument("--timeout", type=float, default=600.0, help="Server-side workflow timeout in seconds")
 
     args = parser.parse_args()
