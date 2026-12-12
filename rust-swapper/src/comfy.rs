@@ -14,11 +14,6 @@ pub fn build_workflow(
     input_dir: &Path,
 ) -> Result<Value, String> {
     if action == "t2i" || action == "generate" {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen");
-
         let prompt = params
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -32,38 +27,6 @@ pub fn build_workflow(
             .and_then(|v| v.as_i64())
             .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
         let resolution = params.get("resolution").and_then(|v| v.as_i64()).unwrap_or(1024);
-
-        if model == "chroma" {
-            let template_path = workflows_dir.join("chroma_t2i.json");
-            let content = std::fs::read_to_string(&template_path)
-                .map_err(|e| format!("Failed to read chroma t2i workflow template {:?}: {}", template_path, e))?;
-            let mut wf: Value = serde_json::from_str(&content)
-                .map_err(|e| format!("Invalid JSON in chroma t2i template: {}", e))?;
-            let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(26);
-            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(3.8);
-
-            // 노드 5: 프롬프트, 노드 6: 네거티브, 노드 7: 해상도, 노드 9: CFG, 노드 11: 스텝, 노드 12: 시드
-            if let Some(node5) = wf.get_mut("5").and_then(|v| v.get_mut("inputs")) {
-                node5["text"] = json!(prompt);
-            }
-            if let Some(node6) = wf.get_mut("6").and_then(|v| v.get_mut("inputs")) {
-                node6["text"] = json!(neg_prompt);
-            }
-            if let Some(node7) = wf.get_mut("7").and_then(|v| v.get_mut("inputs")) {
-                node7["width"] = json!(resolution);
-                node7["height"] = json!(resolution);
-            }
-            if let Some(node9) = wf.get_mut("9").and_then(|v| v.get_mut("inputs")) {
-                node9["cfg"] = json!(cfg);
-            }
-            if let Some(node11) = wf.get_mut("11").and_then(|v| v.get_mut("inputs")) {
-                node11["steps"] = json!(steps);
-            }
-            if let Some(node12) = wf.get_mut("12").and_then(|v| v.get_mut("inputs")) {
-                node12["noise_seed"] = json!(seed);
-            }
-            return Ok(wf);
-        }
 
         let template_path = workflows_dir.join("qwen_image_2_1_t2i.json");
         let content = std::fs::read_to_string(&template_path)

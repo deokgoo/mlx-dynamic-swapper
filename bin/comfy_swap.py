@@ -77,7 +77,7 @@ def main():
     p_gen.add_argument("--seed", type=int, default=None, help="Random seed")
     p_gen.add_argument("--steps", type=int, default=28, help="Sampling steps (28 default, 14 fast draft)")
     p_gen.add_argument("--resolution", type=int, default=1024, help="Resolution")
-    p_gen.add_argument("--model", "-m", default=None, help="Optional model variant (e.g. qwen, chroma)")
+    p_gen.add_argument("--model", "-m", default=None, help="Optional model variant (e.g. qwen)")
     p_gen.add_argument("--timeout", type=float, default=600.0, help="Server-side workflow timeout in seconds")
 
     # 2. edit (i2i)
