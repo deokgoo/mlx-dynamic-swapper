@@ -35,7 +35,6 @@ interface SystemStats {
   };
   active_model: string;
   main_running: boolean;
-  compact_running: boolean;
   comfy_running?: boolean;
   is_locked?: boolean;
 }
@@ -118,8 +117,7 @@ export default function App() {
             },
             active_model: statusData.active_model || 'main',
             main_running: statusData.main_running ?? true,
-            compact_running: statusData.compact_running ?? false,
-            comfy_running: false,
+            comfy_running: statusData.comfy_running ?? false,
             is_locked: false,
           });
         }
@@ -232,7 +230,6 @@ export default function App() {
   const memTotalGb = stats?.system_memory.total_gb ?? 36.0;
 
   const isMainActive = stats?.active_model === 'main';
-  const isCompactActive = stats?.active_model === 'compact';
   const isComfyActive = stats?.comfy_running || stats?.active_model === 'comfyui';
 
   return (
@@ -522,55 +519,7 @@ export default function App() {
           </button>
         </div>
 
-        {/* Layer 2: Compaction / Secondary Model */}
-        <div
-          className={`glass-panel ${isCompactActive ? 'glass-panel-glow' : ''}`}
-          style={{
-            padding: '20px',
-            position: 'relative',
-            borderColor: isCompactActive ? 'rgba(192, 132, 252, 0.4)' : 'var(--border-card)',
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-            <span className="badge badge-warning">Track 2 • Context Compactor</span>
-            <span className={`badge ${isCompactActive ? 'badge-online' : 'badge-idle'}`}>
-              <span className={`pulse-dot ${isCompactActive ? 'pulse-green' : 'pulse-gray'}`}></span>
-              {isCompactActive ? 'COMPACTING' : 'ON-DEMAND'}
-            </span>
-          </div>
-
-          <h3 style={{ fontSize: '1.15rem', fontWeight: 700, marginBottom: '4px' }}>
-            Gemma 4 26B-A4B MoE
-          </h3>
-          <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-            Context Summarization • 4-Section Density Compactor
-          </p>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.8rem', marginBottom: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-muted)' }}>Dedicated Port:</span>
-              <code>1235 (Backend: 18235)</code>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-muted)' }}>Compaction Speed:</span>
-              <strong style={{ color: '#c084fc' }}>~5-8s latency</strong>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--text-muted)' }}>Trigger:</span>
-              <span>Context Threshold &gt; 26K</span>
-            </div>
-          </div>
-
-          <button
-            className="btn-action"
-            style={{ width: '100%', justifyContent: 'center' }}
-            disabled
-          >
-            Automatic On-Demand
-          </button>
-        </div>
-
-        {/* Layer 3: ComfyUI Diffusion Pipeline */}
+        {/* Layer 2: ComfyUI Diffusion Pipeline */}
         <div
           className={`glass-panel ${isComfyActive ? 'glass-panel-glow' : ''}`}
           style={{
@@ -580,7 +529,7 @@ export default function App() {
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-            <span className="badge badge-error">Track 3 • Image Pipeline</span>
+            <span className="badge badge-error">Track 2 • Image Pipeline</span>
             <span className={`badge ${isComfyActive ? 'badge-online' : 'badge-idle'}`}>
               <span className={`pulse-dot ${isComfyActive ? 'pulse-green' : 'pulse-gray'}`}></span>
               {isComfyActive ? 'GENERATING' : 'IDLE (0 MB VRAM)'}
