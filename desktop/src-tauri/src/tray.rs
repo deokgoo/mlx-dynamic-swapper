@@ -164,7 +164,9 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|_app, event| {
             match event.id().0.as_str() {
                 "restart" => {
-                    restart_daemon_internal();
+                    if let Err(e) = restart_daemon_internal() {
+                        log::error!("daemon restart failed: {e}");
+                    }
                 }
                 "quit" => {
                     std::process::exit(0);
@@ -307,16 +309,138 @@ fn spawn_status_poller(
     });
 }
 
-fn restart_daemon_internal() {
-    let _ = Command::new("pkill")
-        .args(&["-f", "rust-swapper"])
-        .output();
+/// Restart the daemon, preferring launchd over ad-hoc process killing.
+///
+/// Primary: `launchctl kickstart -k gui/<uid>/ai.mlx.server` — launchd (which
+/// owns the KeepAlive service) kills and restarts the daemon for us, so the
+/// tray app never needs to know the daemon's pid.
+///
+/// Fallback (service not registered with launchd, e.g. manually started
+/// daemon): read `daemon.pid` from the daemon's own stats endpoint, verify the
+/// pid really is the installed `~/.mlx-server/bin/mlx-swapper` binary before
+/// killing it (never kill an unrelated process), send SIGTERM, and respawn the
+/// binary directly if launchd does not bring it back.
+///
+/// No `pkill -f`/`pkill -x` patterns: those also match this tray app (its
+/// process name used to collide with the daemon's).
+fn restart_daemon_internal() -> Result<(), String> {
+    let uid = current_uid()?;
+    let service = format!("gui/{uid}/ai.mlx.server");
 
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let _ = Command::new("mlx-dynamic-swapper")
-            .spawn();
-    });
+    let out = Command::new("launchctl")
+        .args(["kickstart", "-k", &service])
+        .output()
+        .map_err(|e| format!("failed to run launchctl: {e}"))?;
+
+    if out.status.success() {
+        log::info!("daemon restarted via launchctl kickstart ({service})");
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    log::warn!(
+        "launchctl kickstart failed ({})",
+        stderr.trim().lines().next().unwrap_or("unknown error")
+    );
+
+    // Fallback: verified-pid SIGTERM + respawn.
+    let pid = fetch_daemon_pid()?;
+    verify_daemon_pid(pid)?;
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("failed to send SIGTERM to pid {pid}: {e}"))?;
+    if !kill.status.success() {
+        let msg = String::from_utf8_lossy(&kill.stderr);
+        return Err(format!(
+            "kill -TERM {pid} failed: {}",
+            msg.trim().lines().next().unwrap_or("unknown error")
+        ));
+    }
+
+    // Give launchd KeepAlive a chance to respawn it; if not, spawn directly.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        if fetch_daemon_pid().is_ok() {
+            log::info!("daemon came back with a new pid (launchd KeepAlive)");
+            return Ok(());
+        }
+    }
+
+    spawn_installed_daemon()?;
+    Ok(())
+}
+
+fn current_uid() -> Result<u32, String> {
+    let out = Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|e| format!("failed to run `id -u`: {e}"))?;
+    if !out.status.success() {
+        return Err("`id -u` failed".to_string());
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| format!("unexpected `id -u` output: {e}"))
+}
+
+/// Ask the running daemon for its own pid via the stats endpoint.
+fn fetch_daemon_pid() -> Result<u32, String> {
+    let client = http_client();
+    let resp = client
+        .get(format!("{DAEMON_BASE}/v1/system/stats"))
+        .send()
+        .map_err(|e| format!("daemon stats unreachable: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("daemon stats returned invalid JSON: {e}"))?;
+    json["daemon"]["pid"]
+        .as_u64()
+        .map(|p| p as u32)
+        .ok_or_else(|| "daemon stats missing daemon.pid".to_string())
+}
+
+/// Confirm `pid` is really the installed mlx-swapper binary before killing it.
+fn verify_daemon_pid(pid: u32) -> Result<(), String> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .map_err(|e| format!("failed to run `ps -p {pid}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("pid {pid} does not exist"));
+    }
+    let exe = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let expected = installed_daemon_path();
+    if exe != expected {
+        return Err(format!(
+            "pid {pid} is not the installed daemon (executable `{exe}`, expected `{expected}`); refusing to kill it"
+        ));
+    }
+    Ok(())
+}
+
+fn installed_daemon_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/nonexistent".to_string());
+    format!("{home}/.mlx-server/bin/mlx-swapper")
+}
+
+fn spawn_installed_daemon() -> Result<(), String> {
+    let path = installed_daemon_path();
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!(
+            "daemon did not come back and `{path}` does not exist; install it first (install.sh)"
+        ));
+    }
+    Command::new(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{path}`: {e}"))?;
+    log::info!("daemon respawned directly from {path}");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -408,8 +532,7 @@ pub fn hide_popup(app: tauri::AppHandle) -> Result<(), String> {
 /// Restart the daemon process.
 #[tauri::command]
 pub fn restart_swapper() -> Result<(), String> {
-    restart_daemon_internal();
-    Ok(())
+    restart_daemon_internal()
 }
 
 // ---------------------------------------------------------------------------
