@@ -194,7 +194,6 @@ pub fn create_main_router(state: AppState) -> Router {
 
     // --- 공개 플레인 ---
     // 정보성 엔드포인트(/v1/models, /status, /health 등)와 대시보드.
-    // 프록시는 의도적으로 네트워크 접근 가능 → permissive CORS 유지.
     let public = Router::new()
         .route("/", get(redirect_to_dashboard))
         .route("/health", get(health_check))
@@ -206,10 +205,20 @@ pub fn create_main_router(state: AppState) -> Router {
         .nest_service("/dashboard", ServeDir::new(dist_path))
         .layer(CorsLayer::permissive());
 
-    public
-        .merge(control)
+    // --- 프록시 폴백 (blocker C) ---
+    // fallback은 어떤 명시 라우트에도 매칭되지 않는 경로만 받는다: 컨트롤 플레인
+    // 경로는 위에서 전부 명시 등록했으므로 fallback은 컨트롤 플레인 요청을 절대
+    // 처리하지 않는다 → CORS를 여기에만 적용해도 컨트롤 플레인은 무영향
+    // (계속 CORS 레이어 없음).
+    // CorsLayer가 preflight(OPTIONS)를 데몬에서 직접 응답하고(백엔드 전달 금지),
+    // 실제 프록시 응답에도 ACAO 헤더를 붙인다 — 브라우저 클라이언트가 1234
+    // 포트를 직접 호출할 수 있도록 하기 위함.
+    let proxy = Router::new()
         .fallback(handle_main_proxy)
-        .with_state(state)
+        .layer(CorsLayer::permissive())
+        .with_state(state.clone());
+
+    public.merge(control).fallback_service(proxy).with_state(state)
 }
 
 pub fn create_compact_router(state: AppState) -> Router {
@@ -1737,5 +1746,124 @@ mod http_tests {
             json!({ "model": "test", "messages": [] }).to_string(),
         ))
         .unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // 프록시 CORS 테스트 (blocker C)
+    // -------------------------------------------------------------------------
+
+    const ACAO: &str = "access-control-allow-origin";
+
+    /// 브라우저 preflight 요청 (Origin + Access-Control-Request-* 필수).
+    fn preflight_request(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("OPTIONS")
+            .uri(uri)
+            .header(HOST, "localhost:1234")
+            .header(ORIGIN, "http://localhost:3000")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization,content-type")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_main_proxy_preflight_answered_by_daemon_with_cors() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        // 백엔드는 떠 있지 않다 — preflight가 백엔드로 전달되면 실패해야 정상이지만,
+        // 데몬의 CorsLayer가 직접 응답해야 한다.
+        let resp = app
+            .oneshot(preflight_request("/v1/chat/completions"))
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success(),
+            "preflight must be answered by the daemon, got {}",
+            resp.status()
+        );
+        assert!(
+            resp.headers().contains_key(ACAO),
+            "preflight response must carry {ACAO}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_main_proxy_real_response_has_cors() {
+        let (state, path) = state_with_temp_store();
+        // 토큰을 발급해 프록시 인증 블록이 결정론적으로 401을 내게 한다
+        // (백엔드 연결 없이도 CORS 헤더 검증 가능).
+        let issue_resp = create_main_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/tokens")
+                    .header(HOST, "localhost:1234")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "cors-test" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue_resp.status(), StatusCode::OK);
+
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ORIGIN, "http://localhost:3000")
+                    .body(Body::from(
+                        json!({ "model": "test", "messages": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            resp.headers().contains_key(ACAO),
+            "proxy response must carry {ACAO} even on error paths"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_main_control_plane_has_no_cors_headers() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        // 합법 origin(localhost)이면 가드는 통과시키되, CORS 헤더는 절대 붙지 않는다.
+        let resp = app
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                Some("http://localhost:3000"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !resp.headers().contains_key(ACAO),
+            "control plane must never emit CORS headers"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_compact_proxy_preflight_has_cors() {
+        let state = setup_test_app();
+        let app = create_compact_router(state);
+        let resp = app
+            .oneshot(preflight_request("/v1/chat/completions"))
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        assert!(resp.headers().contains_key(ACAO));
     }
 }
