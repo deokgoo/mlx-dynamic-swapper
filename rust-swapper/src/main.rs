@@ -62,7 +62,9 @@ pub struct TokenStats {
 const MAX_CONCURRENT_GENERATIONS: usize = 2;
 
 /// 생성 슬롯(세마포어 permit)을 취득한다.
-/// 슬롯이 가득 차 있으면 최대 300초까지 대기한 뒤 503을 반환한다.
+/// 슬롯이 가득 차 있으면 최대 300초까지 대기한 뒤 429를 반환한다.
+/// 대기 중 클라이언트가 끊기면 핸들러 future가 drop되면서 acquire future도
+/// 함께 drop되어 대기열에서 빠진다 (permit을 잡은 채 남지 않음).
 async fn acquire_generation_permit(
     state: &AppState,
 ) -> Result<Option<OwnedSemaphorePermit>, (StatusCode, String)> {

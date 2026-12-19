@@ -82,31 +82,41 @@ where
             }),
         },
         Some(cb) => {
-            // tee: 청크를 클라이언트로 전달하면서 버퍼에 누적, 종료 후 usage 파싱
+            // tee: 청크를 클라이언트로 전달하면서 버퍼에 누적, 종료 후 usage 파싱.
+            // permit은 수신측(rx)이 아니라 이 태스크가 소유한다 (차단 3).
+            // 클라이언트가 disconnect해도 백엔드 생성은 즉시 멈추지 않으므로
+            // (연결 종료를 다음 쓰기 시점에야 감지하는 백엔드 실측), 스트림을
+            // drop하고 슬롯을 푸는 대신 백엔드 스트림이 끝날 때까지 drain하며
+            // permit을 보유한다. 그래야 동시 생성 수가 슬롯 수를 넘지 않는다.
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, reqwest::Error>>(32);
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut stream = base;
                 let mut acc: Vec<u8> = Vec::new();
+                let mut client_gone = false;
                 while let Some(chunk) = stream.next().await {
                     if let Ok(b) = &chunk {
                         acc.extend_from_slice(b);
                     }
-                    if tx.send(chunk).await.is_err() {
-                        break; // 클라이언트 연결 종료
+                    if !client_gone {
+                        // tx.closed()와 경합시켜, 끊긴 클라이언트 때문에
+                        // 채널 버퍼가 차서 drain이 막히지 않게 한다.
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => client_gone = true,
+                            sent = tx.send(chunk) => {
+                                if sent.is_err() {
+                                    client_gone = true;
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some((tin, tout)) = extract_usage(&acc) {
                     cb(tin, tout);
                 }
             });
-            let rx_stream = ReceiverStream::new(rx);
-            match permit {
-                None => Box::pin(rx_stream),
-                Some(p) => Box::pin(TrackedByteStream {
-                    inner: rx_stream,
-                    permit: Some(p),
-                }),
-            }
+            Box::pin(ReceiverStream::new(rx))
         }
     }
 }
@@ -314,6 +324,71 @@ mod tests {
     fn test_extract_usage_from_sse_stream() {
         let sse = b"data: {\"choices\":[{\"delta\":{}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
         assert_eq!(extract_usage(sse), Some((5, 7)));
+    }
+
+    #[tokio::test]
+    async fn test_tee_disconnect_holds_permit_until_backend_ends() {
+        // 차단 3: 클라이언트 disconnect(rx drop) 후에도 백엔드 스트림이
+        // 끝날 때까지 permit이 반환되면 안 된다 (동시 생성 수 ≤ 슬롯 수).
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        // 150ms 간격으로 3개 청크를 내고 종료하는 느린 백엔드 대역
+        let base = futures_util::stream::unfold(0u32, |n| async move {
+            if n >= 3 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            Some((Ok(Bytes::from_static(b"data: {}\n\n")), n + 1))
+        });
+        let wrapped = wrap_stream(Box::pin(base), Some(permit), Some(Box::new(|_, _| {})));
+        assert_eq!(sem.available_permits(), 0, "slot held while streaming");
+
+        drop(wrapped); // 클라이언트 disconnect
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "permit must stay held after disconnect until backend ends"
+        );
+
+        for _ in 0..200 {
+            if sem.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sem.available_permits(), 1, "permit released when backend ends");
+    }
+
+    #[tokio::test]
+    async fn test_tee_normal_completion_releases_permit_and_reports_usage() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let usage = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let usage_cb = usage.clone();
+        let base = futures_util::stream::iter(vec![Ok(Bytes::from_static(
+            br#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}"#,
+        ))]);
+        let mut wrapped = wrap_stream(
+            base,
+            Some(permit),
+            Some(Box::new(move |tin, tout| {
+                *usage_cb.lock().unwrap() = Some((tin, tout));
+            })),
+        );
+        let mut received = Vec::new();
+        while let Some(chunk) = wrapped.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(!received.is_empty());
+        for _ in 0..100 {
+            if sem.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sem.available_permits(), 1);
+        assert_eq!(*usage.lock().unwrap(), Some((3, 4)));
     }
 
     #[test]
