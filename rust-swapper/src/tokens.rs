@@ -18,6 +18,10 @@
 //! - Disk I/O는 전부 락 밖에서 수행한다: `issue`/`revoke`는 메모리만 변경하고
 //!   스냅샷을 반환하며, 핸들러가 락을 푼 뒤 `save_to()`로 저장하고 실패 시
 //!   `restore()`로 롤백한다.
+//! - 단, issue/revoke 핸들러는 "메모리 변경 → 저장 → (실패 시) 롤백" 전 과정을
+//!   전용 쓰기 락으로 직렬화한다(blocker B) — 동시 요청이 서로의 tmp를 지우거나
+//!   다른 요청의 변경을 롤백하는 것을 막는다. verify()는 이 락을 잡지 않으므로
+//!   프록시 성능에 영향이 없고, "I/O는 TokenStore 락 밖" 원칙도 유지된다.
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -25,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// 토큰 메타데이터 (평문 키는 저장하지 않음)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,8 +163,19 @@ impl TokenStore {
         }
         let raw_key = generate_key();
         let key_hash = hash_key(&raw_key);
+        // blocker A: id는 키와 무관한 엔트로피(8바이트 랜덤 hex = 64bit)를 쓴다.
+        // 옛 포맷 `tok_{raw_key[..8]}`은 키가 항상 "sk-mlx-…"로 시작해
+        // 실제 고유흐도가 16개에 불과했다 → id 중복 발생 → revoke가 동일 id를
+        // 전부 삭제하고, 로드 검증이 중복을 손상으로 취급해 재시작 후 전 키가
+        // 잠기는 fail-closed 강제가 벌어졌다. 기존 id와 충돌하면 재생성한다.
+        let id = loop {
+            let candidate = format!("tok_{}", random_hex(8));
+            if !self.tokens.iter().any(|t| t.id == candidate) {
+                break candidate;
+            }
+        };
         let meta = TokenMeta {
-            id: format!("tok_{}", &raw_key[..8]),
+            id,
             name: name.to_string(),
             key_prefix: format!("{}...", &raw_key[..12]),
             key_hash,
@@ -224,7 +239,8 @@ impl TokenStore {
 /// - JSON 파싱 및 `tokens` 배열 스키마
 /// - 빈 파일 (손상 입력으로 취급)
 /// - 각 항목의 id/key_hash 비어있지 않음
-/// - id 중복 없음, key_hash 중복 없음
+/// - id 중복 → 손상 대신 id 재발급으로 구제(blocker A: 옛 포맷의 엔트로피
+///   결함이 원인이었으며 키(해시)는 유효함). key_hash 중복만 Corrupt 취급.
 fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -236,12 +252,13 @@ fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
         return Err(LoadError::Corrupt("empty file".into()));
     }
 
-    let file: TokenFile =
+    let mut file: TokenFile =
         serde_json::from_str(&raw).map_err(|e| LoadError::Corrupt(e.to_string()))?;
 
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_hashes = std::collections::HashSet::new();
-    for (i, t) in file.tokens.iter().enumerate() {
+    for i in 0..file.tokens.len() {
+        let t = &file.tokens[i];
         if t.id.trim().is_empty() {
             return Err(LoadError::Corrupt(format!("token[{i}]: empty id")));
         }
@@ -252,12 +269,28 @@ fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
             )));
         }
         if !seen_ids.insert(t.id.clone()) {
-            return Err(LoadError::Corrupt(format!(
-                "token[{i}]: duplicate id '{}'",
-                t.id
-            )));
+            // blocker A 복구 경로: id 중복은 옛 포맷(키 접두어 파생)의 엔트로피
+            // 결함에서 발생한 legitimate 데이터다. 해시가 멀쩡하면 키 자체는
+            // 유효하므로, 조용히 전부 잠그는 것(fail-closed)보다 낫다 —
+            // 중복 항목에 고유 id를 재발급해 키를 구제한다.
+            // (재발급 id는 다음 issue/revoke 저장 시 파일에 영속된다.)
+            let repaired = loop {
+                let candidate = format!("tok_{}", random_hex(8));
+                if seen_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            warn!(
+                old_id = %t.id,
+                new_id = %repaired,
+                index = i,
+                "duplicate token id repaired on load — unique id re-issued, key preserved"
+            );
+            file.tokens[i].id = repaired;
+            continue;
         }
         if !seen_hashes.insert(t.key_hash.clone()) {
+            // key_hash 중복은 랜덤 키에서는 발생 불가 → 진짜 손상 취급.
             return Err(LoadError::Corrupt(format!(
                 "token[{i}] ({}): duplicate key_hash",
                 t.id
@@ -299,7 +332,9 @@ pub fn save_to(path: &Path, tokens: &[TokenMeta]) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(&file).map_err(|e| format!("serialize tokens: {e}"))?;
 
-    let tmp = path.with_extension("json.tmp");
+    // blocker B: tmp 파일명은 시도마다 pid+랜덤으로 유니크하게 만든다.
+    // 고정 `tokens.json.tmp`는 동시 저장이 서로의 tmp를 삭제하며
+    // rename ENOENT / 메모리-파일 불일치를 만들었다.
 
     // 대상 파일이 이미 존재하고 읽기 전용이면 덮어쓰기를 거부한다.
     // (rename만으로는 0400 파일 교체가 가능하므로, 명시적으로 실패시켜
@@ -318,19 +353,28 @@ pub fn save_to(path: &Path, tokens: &[TokenMeta]) -> Result<(), String> {
     }
 
     // O_EXCL + 0600로 temp 파일 생성 (생성 시각부터 0600 — chmod 사후 처리 금지)
+    // blocker B: 이름이 매 시도마다 유니크하므로 AlreadyExists는 랜덤 충돌로만
+    // 발생한다. 남의 진행 중 tmp를 절대 삭제하지 않고, 새 이름으로만 재시도한다.
+    let tmp;
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true).mode(0o600);
-        // stale tmp가 남아 있으면 제거하고 한 번만 재시도
-        let f = match opts.open(&tmp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp);
-                opts.open(&tmp).map_err(|e| format!("open tmp: {e}"))?
+        let mut opened = None;
+        for _ in 0..5 {
+            let candidate = unique_tmp_path(path);
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    opened = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("open tmp: {e}")),
             }
-            Err(e) => return Err(format!("open tmp: {e}")),
-        };
+        }
+        let (t, f) =
+            opened.ok_or_else(|| "open tmp: random-name collision 5x — giving up".to_string())?;
+        tmp = t;
         let mut w = std::io::BufWriter::new(f);
         w.write_all(json.as_bytes())
             .map_err(|e| format!("write tmp: {e}"))?;
@@ -379,10 +423,28 @@ fn hash_key(key: &str) -> String {
 
 /// 무작위 API 키 생성 (sk-mlx-... 형식, 32바이트 hex)
 fn generate_key() -> String {
+    format!("sk-mlx-{}", random_hex(32))
+}
+
+/// n바이트 무작위 → 2n자 hex 문자열 (token id·tmp 파일명용, blocker A/B)
+fn random_hex(n_bytes: usize) -> String {
     let mut rng = rand::thread_rng();
-    let bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
-    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    format!("sk-mlx-{}", hex)
+    (0..n_bytes)
+        .map(|_| format!("{:02x}", rng.gen::<u8>()))
+        .collect()
+}
+
+/// 유니크 tmp 파일 경로: `tokens.json.<pid>.<rand8>.tmp` (blocker B)
+///
+/// pid + 랜덤 접미사 덕분에 동시 저장/동시 실행 인스턴스가 tmp 경로를 공유하지
+/// 않는다. 남아돌 수 있는 옛 포맷 tmp(`tokens.json.tmp`)는 아무것도 건드리지
+/// 않는다 — 다른 프로세스의 진행 중 tmp를 삭제하지 않기 위함.
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        random_hex(4)
+    ))
 }
 
 #[cfg(test)]
@@ -467,18 +529,25 @@ mod tests {
         assert!(store.list().unwrap().is_empty());
     }
 
-    /// id 중복 / key_hash 중복 / 빈 id / 빈 key_hash → 거부.
+    /// id 중복 → 재발급으로 구제(blocker A) / key_hash 중복 / 빈 id / 빈 key_hash → 거부.
     #[test]
     fn test_duplicate_and_empty_validation() {
         let dir = TempDir::new("validate");
         let path = dir.path().join("tokens.json");
 
+        // blocker A: id 중복은 손상이 아니라 id 재발급으로 구제된다
+        // (해시가 멀쩡하면 키는 유효 — 조용한 fail-closed 강제는 거부).
         let dup_ids = r#"{"tokens":[
             {"id":"tok_a","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"h1","created_at":1,"last_used_at":null},
             {"id":"tok_a","name":"b","key_prefix":"sk-mlx-bbbb...","key_hash":"h2","created_at":2,"last_used_at":null}
         ]}"#;
         write_file(&path, dup_ids);
-        assert!(TokenStore::new_for_test(path.clone()).load_failed(), "duplicate ids must be rejected");
+        let store = TokenStore::new_for_test(path.clone());
+        assert!(!store.load_failed(), "duplicate ids must be repaired, not rejected");
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2, "both tokens must be rescued");
+        assert_ne!(list[0].id, list[1].id, "repaired ids must be unique");
+        assert_eq!(list[0].id, "tok_a", "first occurrence keeps its id");
 
         let dup_hashes = r#"{"tokens":[
             {"id":"tok_a","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"same","created_at":1,"last_used_at":null},
@@ -611,9 +680,10 @@ mod tests {
         assert!(list[0].last_used_at.is_some());
     }
 
-    /// temp 파일이 stale로 남아 있어도 저장이 복구되는지 (O_EXCL 재시도 경로).
+    /// 옛 포맷 stale tmp(`tokens.json.tmp`)가 남아 있어도 저장은 성공하고,
+    /// 남의 파일을 임의 삭제하지 않는다 (blocker B: 유니크 tmp 이름 정책).
     #[test]
-    fn test_save_cleans_stale_tmp() {
+    fn test_save_ignores_stale_tmp() {
         let dir = TempDir::new("stale-tmp");
         let path = dir.path().join("tokens.json");
         let tmp = path.with_extension("json.tmp");
@@ -622,6 +692,99 @@ mod tests {
         store.issue("s").unwrap();
         save_to(&path, &store.snapshot()).unwrap();
         assert!(path.exists());
-        assert!(!tmp.exists(), "stale tmp must be replaced/removed");
+        // 유니크 이름 저장이므로 stale tmp는 삭제 대상이 아니다 — 그대로 남는다.
+        assert!(tmp.exists(), "stale tmp must be left untouched (not ours to delete)");
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "stale garbage");
+    }
+
+    // -------------------------------------------------------------------------
+    // blocker A: id 엔트로피 / blocker B: 동시 저장
+    // -------------------------------------------------------------------------
+
+    /// 50회 연속 발급 → id가 모두 고유하고, 키와 무관한 64bit 엔트로피 형식인지.
+    /// (옛 포맷은 `sk-mlx-` 접두어 때문에 고유흐도가 16개뿐이었다)
+    #[test]
+    fn test_issue_ids_unique_50() {
+        let dir = TempDir::new("id-entropy");
+        let path = dir.path().join("tokens.json");
+        let mut store = TokenStore::new_for_test(path.clone());
+
+        let mut ids = std::collections::HashSet::new();
+        let mut plains = Vec::new();
+        for i in 0..50 {
+            let (meta, plain) = store.issue(&format!("k{i}")).unwrap();
+            assert!(ids.insert(meta.id.clone()), "id collision at issue #{i}: {}", meta.id);
+            // 형식: tok_ + 16자 hex (8바이트 랜덤)
+            let suffix = meta.id.strip_prefix("tok_").unwrap();
+            assert_eq!(suffix.len(), 16, "id suffix must be 8 bytes of hex");
+            assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()), "id suffix must be hex");
+            plains.push(plain);
+        }
+        assert_eq!(ids.len(), 50);
+
+        // 저장 → 재시작 → 50개 모두 인증 통과 (revoke 강제가 없어야 함)
+        save_to(&path, &store.snapshot()).unwrap();
+        let store2 = TokenStore::new_for_test(path);
+        assert!(!store2.load_failed());
+        assert_eq!(store2.list().unwrap().len(), 50);
+    }
+
+    /// 중복 id 파일을 로드해도 키(해시)가 구제되는지 — 재시작 후에도
+    /// 원본 키로 인증이 통과해야 한다 (blocker A 복구 경로).
+    #[test]
+    fn test_duplicate_id_load_rescues_keys() {
+        let dir = TempDir::new("dup-rescue");
+        let path = dir.path().join("tokens.json");
+        // 같은 id, 다른 해시 2개 (옛 버그가 만든 파일을 시뮬레이션)
+        write_file(
+            &path,
+            r#"{"tokens":[
+                {"id":"tok_sk-mlx-6","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"h1","created_at":1,"last_used_at":null},
+                {"id":"tok_sk-mlx-6","name":"b","key_prefix":"sk-mlx-bbbb...","key_hash":"h2","created_at":2,"last_used_at":null}
+            ]}"#,
+        );
+        let mut store = TokenStore::new_for_test(path.clone());
+        assert!(!store.load_failed(), "duplicate ids must not lock the store");
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_ne!(list[0].id, list[1].id);
+        // 구제 시 키 해시가 보존되는지 간접 확인: key_prefix는 서로 다르고,
+        // revoke가 두 항목을 정확히 구분한다.
+        assert_ne!(list[0].key_prefix, list[1].key_prefix);
+
+        // 구제된 id로 revoke가 정확히 1개만 지우는지 (중복 id-era 강제 버그 재현 방지)
+        assert!(store.revoke(&list[1].id).unwrap());
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    /// 동시 저장 부하: 16개 스레드가 동시에 issue+save_to → 전부 성공하고,
+    /// 최종 파일은 유효한 JSON이며 tmp가 서로를 지우지 않는다 (blocker B).
+    #[test]
+    fn test_concurrent_save_to() {
+        let dir = TempDir::new("concurrent-save");
+        let path = dir.path().join("tokens.json");
+        let path = std::sync::Arc::new(path);
+
+        let mut handles = Vec::new();
+        for t in 0..16 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut store = TokenStore::new_for_test(path.to_path_buf());
+                store.issue(&format!("t{t}")).unwrap();
+                save_to(&path, &store.snapshot())
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (i, r) in results.iter().enumerate() {
+            assert!(r.is_ok(), "concurrent save #{i} failed: {:?}", r);
+        }
+
+        // 최종 파일은 유효 JSON
+        let content = std::fs::read_to_string(&*path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert!(v["tokens"].is_array());
+
+        // 고정 tmp(`tokens.json.tmp`)을 쓰지 않는지: 생성되지 않아야 함
+        assert!(!path.with_extension("json.tmp").exists());
     }
 }

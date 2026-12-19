@@ -39,6 +39,9 @@ pub struct AppState {
     pub pipeline: Arc<pipeline::RequestPipeline>,
     pub token_stats: Arc<Mutex<TokenStats>>,
     pub token_store: Arc<Mutex<tokens::TokenStore>>,
+    /// blocker B: issue/revoke 전 과정(메모리 변경→저장→롤백) 직렬화 전용 락.
+    /// token_store 락과 분리 — verify()는 이 락을 잡지 않아 프록시 경로에 영향 없음.
+    pub token_write_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -88,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
         token_stats: Arc::new(Mutex::new(TokenStats::default())),
         token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
+        token_write_lock: Arc::new(Mutex::new(())),
     };
 
     // 3. 서버 시작 시 Main 모델 자동 기동
@@ -489,12 +493,18 @@ struct IssueTokenRequest {
 
 /// [Issue Token] 새 API 키 발급 — 평문 키는 이 응답에서 1회만 표시
 ///
-/// 저장 정책(blocker 5): 메모리 변경은 락 안에서, 디스크 쓰기는 락 밖에서
-/// 수행하고, 실패 시 메모리를 이전 스냅샷으로 롤백한 뒤 500을 반환한다.
+/// 저장 정책(blocker 5+B): "메모리 변경 → 디스크 저장 → 실패 시 롤백" 전 과정을
+/// `token_write_lock`으로 직렬화한다. 동시 issue/revoke가 서로의 tmp 파일을
+/// 지우거나(고정 tmp 경로 시절) 다른 요청의 변경을 롤백하는 것을 막는다.
+/// 직렬화 덕분에 실패 시 `restore(prev)`는 "내 변경만" 되돌리는 것이 정확해진다.
+/// verify()는 이 락을 잡지 않는다 — 프록시 경로 성능 무영향.
 async fn issue_token(
     State(state): State<AppState>,
     Json(req): Json<IssueTokenRequest>,
 ) -> axum::response::Response {
+    // blocker B: 발급 전 과정을 직렬화 (token_store 락과 분리된 전용 락)
+    let _write_guard = state.token_write_lock.lock().await;
+
     let name = req
         .name
         .filter(|n| !n.trim().is_empty())
@@ -540,11 +550,14 @@ async fn issue_token(
     Json(json!({ "status": "success", "token": plain, "meta": meta })).into_response()
 }
 
-/// [Revoke Token] id로 토큰 폐기 (issue_token과 동일한 저장/롤백 정책)
+/// [Revoke Token] id로 토큰 폐기 (issue_token과 동일한 직렬화/저장/롤백 정책 — blocker B)
 async fn revoke_token(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    // blocker B: 폐기 전 과정을 직렬화 (token_store 락과 분리된 전용 락)
+    let _write_guard = state.token_write_lock.lock().await;
+
     let (found, snapshot, prev, path) = {
         let mut store = state.token_store.lock().await;
         let prev = store.snapshot();
@@ -1222,6 +1235,7 @@ mod http_tests {
             pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
             token_stats: Arc::new(Mutex::new(TokenStats::default())),
             token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
+            token_write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1536,6 +1550,170 @@ mod http_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -------------------------------------------------------------------------
+    // blocker A/B: 동시 issue/revoke HTTP 테스트
+    // -------------------------------------------------------------------------
+
+    /// 30개 동시 issue → 전부 200, list = 파일 = 30개, 재시작 후 전부 인증 통과.
+    /// (고정 tmp 경로 시절에는 rename ENOENT 500과 메모리-파일 불일치가 발생했다)
+    #[tokio::test]
+    async fn test_concurrent_issue_30_all_succeed() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state.clone());
+
+        let mut handles = Vec::new();
+        for i in 0..30 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/tokens")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(json!({ "name": format!("conc-{i}") }).to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), resp.into_body().collect().await.unwrap().to_bytes())
+            }));
+        }
+
+        let mut plains = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            let (status, body) = h.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "concurrent issue #{i} must be 200");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            plains.push(v["token"].as_str().unwrap().to_string());
+            assert!(ids.insert(v["meta"]["id"].as_str().unwrap().to_string()));
+        }
+
+        // 메모리(list) = 파일 = 30개 일치
+        let list_resp = create_main_router(state.clone())
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = list_resp.into_body().collect().await.unwrap().to_bytes();
+        let list: Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 30);
+
+        // 파일도 30개 (메모리-파일 불일치 방지)
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file["tokens"].as_array().unwrap().len(), 30);
+
+        // "재시작" = 파일에서 재로드 → 30개 모두 인증 통과
+        let mut store = tokens::TokenStore::new_for_test(path.clone());
+        assert!(!store.load_failed());
+        assert_eq!(store.list().unwrap().len(), 30);
+        for plain in &plains {
+            assert!(
+                store.verify(plain).unwrap().is_some(),
+                "key must authenticate after reload"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// issue+revoke 혼합 동시 부하 → 결과 개 일관성 (부활/소실 없음):
+    /// 최종 파일 = 메모리 = (기존 5 + 20 issue - 10 revoke)개.
+    #[tokio::test]
+    async fn test_concurrent_issue_revoke_mixed() {
+        let (state, path) = state_with_temp_store();
+        // 기존 토큰 5개 시드
+        {
+            let mut store = state.token_store.lock().await;
+            for i in 0..5 {
+                store.issue(&format!("seed-{i}")).unwrap();
+            }
+            tokens::save_to(&path, &store.snapshot()).unwrap();
+        }
+
+        // 20개 issue
+        let mut issued_ids = Vec::new();
+        let mut issue_handles = Vec::new();
+        let app = create_main_router(state.clone());
+        for i in 0..20 {
+            let app = app.clone();
+            issue_handles.push(tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/tokens")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(json!({ "name": format!("mix-{i}") }).to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                v["meta"]["id"].as_str().unwrap().to_string()
+            }));
+        }
+        for h in issue_handles {
+            issued_ids.push(h.await.unwrap());
+        }
+
+        // 그중 10개를 동시에 revoke
+        let mut revoke_handles = Vec::new();
+        let app = create_main_router(state.clone());
+        for id in issued_ids.iter().take(10) {
+            let app = app.clone();
+            let id = id.clone();
+            revoke_handles.push(tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/system/tokens/{id}"))
+                    .header(HOST, "localhost:1234")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }));
+        }
+        for h in revoke_handles {
+            assert_eq!(h.await.unwrap(), StatusCode::OK);
+        }
+
+        // 최종: 메모리 = 파일 = 5 + 20 - 10 = 15
+        let list_resp = create_main_router(state.clone())
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list: Value =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 15);
+
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file["tokens"].as_array().unwrap().len(), 15);
+
+        // revoke된 id가 부활하지 않는지
+        let remaining: Vec<String> = list["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect();
+        for id in issued_ids.iter().take(10) {
+            assert!(!remaining.contains(id), "revoked id {id} must not resurrect");
+        }
         let _ = std::fs::remove_file(&path);
     }
 
