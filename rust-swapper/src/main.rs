@@ -8,17 +8,19 @@ mod config;
 mod pipeline;
 mod process;
 mod proxy;
+mod tokens;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use config::Config;
 use process::ProcessManager;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -35,6 +37,16 @@ pub struct AppState {
     pub last_active_model: Arc<Mutex<String>>,
     pub current_main_model: Arc<Mutex<PathBuf>>,
     pub pipeline: Arc<pipeline::RequestPipeline>,
+    pub token_stats: Arc<Mutex<TokenStats>>,
+    pub token_store: Arc<Mutex<tokens::TokenStore>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TokenStats {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub requests: u64,
+    pub swaps: u64,
 }
 
 #[tokio::main]
@@ -74,6 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_active_model: Arc::new(Mutex::new("main".to_string())),
         current_main_model: Arc::new(Mutex::new(initial_main_model.clone())),
         pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
+        token_stats: Arc::new(Mutex::new(TokenStats::default())),
+        token_store: Arc::new(Mutex::new(tokens::TokenStore::load())),
     };
 
     // 3. 서버 시작 시 Main 모델 자동 기동
@@ -112,8 +126,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("✔ Compact Proxy listening on http://127.0.0.1:{}", config.proxy_port_compact);
 
     // 7. 메인 및 컴팩트 서버 동시 실행 + Graceful Shutdown
+    //    (메인 라우터는 ConnectInfo 필요 — 토큰 관리 엔드포인트의 localhost 검사용)
     tokio::select! {
-        _ = axum::serve(main_listener, main_router) => {},
+        _ = axum::serve(
+            main_listener,
+            main_router.into_make_service_with_connect_info::<SocketAddr>(),
+        ) => {},
         _ = axum::serve(compact_listener, compact_router) => {},
         _ = tokio::signal::ctrl_c() => {
             info!("🛑 Shutdown signal received! Cleaning up all child processes...");
@@ -139,6 +157,13 @@ pub fn create_main_router(state: AppState) -> Router {
         .route("/v1/system/stats", get(system_stats_handler))
         .route("/v1/system/models", get(system_models_handler))
         .route("/v1/system/switch-model", post(handle_system_switch_model))
+        .route("/v1/system/plugins", get(get_plugin_states))
+        .route("/v1/system/toggle-plugin", post(handle_toggle_plugin))
+        .route(
+            "/v1/system/tokens",
+            get(list_tokens).post(issue_token),
+        )
+        .route("/v1/system/tokens/:id", delete(revoke_token))
         .route("/v1/comfy/run", post(handle_comfy_run))
         .route("/v1/swap/lock", post(handle_swap_lock))
         .route("/v1/swap/unlock", post(handle_swap_unlock))
@@ -194,7 +219,7 @@ async fn get_total_system_memory_gb() -> f64 {
     36.0
 }
 
-/// [System Stats] GPU/RAM 상태 + 모델 포트 상태 + 활성 모델
+/// [System Stats] GPU/RAM 상태 + 모델 포트 상태 + 활성 모델 + 토큰 통계
 async fn system_stats_handler(State(state): State<AppState>) -> impl IntoResponse {
     let mut free_pct = 46.0;
     if let Ok(output) = tokio::process::Command::new("memory_pressure").output().await {
@@ -227,6 +252,8 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
     let main_running = state.process_mgr.is_main_running().await;
     let compact_running = state.process_mgr.is_compact_running().await;
     let active = state.last_active_model.lock().await.clone();
+    let token_stats = state.token_stats.lock().await.clone();
+    let plugin_states = state.pipeline.plugin_states();
 
     Json(json!({
         "system_memory": {
@@ -246,7 +273,14 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
         "main_running": main_running,
         "compact_running": compact_running,
         "comfy_running": false,
-        "is_locked": false
+        "is_locked": false,
+        "tokens": {
+            "in": token_stats.tokens_in,
+            "out": token_stats.tokens_out,
+            "requests": token_stats.requests,
+            "swaps": token_stats.swaps
+        },
+        "plugins": plugin_states
     }))
 }
 
@@ -294,6 +328,121 @@ async fn system_models_handler(State(state): State<AppState>) -> impl IntoRespon
 #[derive(Deserialize)]
 struct SwitchModelRequest {
     model: String,
+}
+
+#[derive(Deserialize)]
+struct TogglePluginRequest {
+    plugin: String,
+    enabled: bool,
+}
+
+/// [Plugin States] 현재 플러그인 활성화 상태 반환
+async fn get_plugin_states(State(state): State<AppState>) -> impl IntoResponse {
+    let states = state.pipeline.plugin_states();
+    Json(json!({ "plugins": states }))
+}
+
+/// [Toggle Plugin] 플러그인 on/off 토글 (파이프라인에 즉시 반영)
+async fn handle_toggle_plugin(
+    State(state): State<AppState>,
+    Json(req): Json<TogglePluginRequest>,
+) -> impl IntoResponse {
+    if !state.pipeline.set_plugin(&req.plugin, req.enabled) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": format!("Unknown plugin: {}", req.plugin) })),
+        );
+    }
+    info!("🔌 Plugin '{}' toggled to {}", req.plugin, req.enabled);
+    let states = state.pipeline.plugin_states();
+    (StatusCode::OK, Json(json!({ "status": "success", "plugins": states })))
+}
+
+/// 토큰 통계 누적 (프록시에서 SSE 응답 파싱 시 호출)
+async fn record_token_usage(state: &AppState, tokens_in: u64, tokens_out: u64) {
+    let mut stats = state.token_stats.lock().await;
+    stats.tokens_in += tokens_in;
+    stats.tokens_out += tokens_out;
+    stats.requests += 1;
+}
+
+// ---------------------------------------------------------------------------
+// API 토큰 관리 엔드포인트 (localhost 전용)
+// ---------------------------------------------------------------------------
+
+/// 로컬 요청만 허용 (127.x / ::1)
+fn is_local(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+fn forbidden_local_only() -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "status": "error", "message": "token management is localhost-only" })),
+    )
+        .into_response()
+}
+
+/// [List Tokens] 발급된 토큰 메타데이터 목록 (평문 키는 포함되지 않음)
+async fn list_tokens(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    if !is_local(&addr) {
+        return forbidden_local_only();
+    }
+    let store = state.token_store.lock().await;
+    Json(json!({ "tokens": store.list() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueTokenRequest {
+    name: Option<String>,
+}
+
+/// [Issue Token] 새 API 키 발급 — 평문 키는 이 응답에서 1회만 표시
+async fn issue_token(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    Json(req): Json<IssueTokenRequest>,
+) -> axum::response::Response {
+    if !is_local(&addr) {
+        return forbidden_local_only();
+    }
+    let name = req
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("key-{}", std::process::id()));
+    let mut store = state.token_store.lock().await;
+    let (meta, plain) = store.issue(name.trim());
+    Json(json!({ "status": "success", "token": plain, "meta": meta })).into_response()
+}
+
+/// [Revoke Token] id로 토큰 폐기
+async fn revoke_token(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if !is_local(&addr) {
+        return forbidden_local_only();
+    }
+    let mut store = state.token_store.lock().await;
+    if store.revoke(&id) {
+        Json(json!({ "status": "success", "revoked": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "message": format!("token not found: {id}") })),
+        )
+            .into_response()
+    }
+}
+
+/// 스왑 카운트 증가
+async fn record_swap(state: &AppState) {
+    let mut stats = state.token_stats.lock().await;
+    stats.swaps += 1;
 }
 
 /// [System Switch Model] UI에서 요청 시 지정 모델로 원자적 스왑
@@ -574,6 +723,29 @@ async fn handle_main_proxy(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, (StatusCode, String)> {
+    // -1. API 키 인증 (발급된 토큰이 있을 때만 강제 — 마이그레이션 편의)
+    {
+        let mut store = state.token_store.lock().await;
+        if store.has_tokens() {
+            let provided = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
+            match provided {
+                Some(key) if store.verify(key).is_some() => {}
+                _ => {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+    // 백엔드에는 인증 헤더 전달하지 않음
+    let mut headers = headers;
+    headers.remove("authorization");
+
     // 0. 요청에서 타겟 모델 파악
     let requested_model_path = if !body.is_empty() {
         if let Ok(json_val) = serde_json::from_slice::<Value>(&body) {
@@ -633,6 +805,9 @@ async fn handle_main_proxy(
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             *active = "main".to_string();
             *current_main = requested_model_path.clone();
+            drop(active);
+            drop(current_main);
+            record_swap(&state).await;
         }
     }
 
@@ -647,14 +822,23 @@ async fn handle_main_proxy(
         }
     }
 
-    // 3. 🩹 [EAFP / Retry] 1차 프록시 전달 시도
-    let first_try = proxy::forward_request(
+    // 3. 🩹 [EAFP / Retry] 1차 프록시 전달 시도 (토큰 usage 카운팅 tee 포함)
+    let state_for_usage = state.clone();
+    let on_usage = move |tin: u64, tout: u64| {
+        let st = state_for_usage.clone();
+        tokio::spawn(async move {
+            record_token_usage(&st, tin, tout).await;
+        });
+    };
+
+    let first_try = proxy::forward_request_with_usage(
         &state.http_client,
         method.clone(),
         path,
         state.config.port_main_internal,
         headers.clone(),
         payload.clone(),
+        on_usage,
     )
     .await;
 
@@ -708,6 +892,28 @@ async fn handle_compact_proxy(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, (StatusCode, String)> {
+    // 0. API 키 인증 (발급된 토큰이 있을 때만 강제)
+    {
+        let mut store = state.token_store.lock().await;
+        if store.has_tokens() {
+            let provided = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
+            match provided {
+                Some(key) if store.verify(key).is_some() => {}
+                _ => {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+    let mut headers = headers;
+    headers.remove("authorization");
+
     // 1. 요청 처리 전체 동안 스왑 락 유지 (처리 도중 Main 모델이 끼어들어 Compact 프로세스를 종료하는 레이스 컨디션 방지)
     let _lock = state.swap_lock.lock().await;
 
@@ -729,6 +935,8 @@ async fn handle_compact_proxy(
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             *active = "compact".to_string();
+            drop(active);
+            record_swap(&state).await;
         }
     }
 
@@ -742,14 +950,23 @@ async fn handle_compact_proxy(
         }
     }
 
-    // 3. 🩹 [EAFP / Retry] 1차 프록시 전달 시도
-    let first_try = proxy::forward_request(
+    // 3. 🩹 [EAFP / Retry] 1차 프록시 전달 시도 (토큰 usage 카운팅 tee 포함)
+    let state_for_usage = state.clone();
+    let on_usage = move |tin: u64, tout: u64| {
+        let st = state_for_usage.clone();
+        tokio::spawn(async move {
+            record_token_usage(&st, tin, tout).await;
+        });
+    };
+
+    let first_try = proxy::forward_request_with_usage(
         &state.http_client,
         method.clone(),
         path,
         state.config.port_compact_internal,
         headers.clone(),
         payload.clone(),
+        on_usage,
     )
     .await;
 
@@ -803,6 +1020,8 @@ mod http_tests {
             last_active_model: Arc::new(Mutex::new("main".to_string())),
             current_main_model: Arc::new(Mutex::new(conf.model_main_path.clone())),
             pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
+            token_stats: Arc::new(Mutex::new(TokenStats::default())),
+            token_store: Arc::new(Mutex::new(tokens::TokenStore::load())),
         }
     }
 

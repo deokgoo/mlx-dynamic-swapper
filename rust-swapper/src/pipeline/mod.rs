@@ -9,6 +9,7 @@ pub mod thinking;
 pub mod tool_guard;
 
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use tracing::{error, info};
 
 pub use anti_loop::AntiLoopGuardFilter;
@@ -16,6 +17,27 @@ pub use compaction::CompactionInterceptorFilter;
 pub use model_route::ModelRouteFilter;
 pub use thinking::ThinkingNormalizerFilter;
 pub use tool_guard::UniversalToolGuardFilter;
+
+/// [Plugin States] 동작 계열 플러그인들의 런타임 on/off 상태
+/// 코어 라우팅(ModelRoute)은 항상 켜져 있고, 이 플래그들은 토글 대상입니다.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PluginStates {
+    pub tool_guard: bool,
+    pub anti_loop: bool,
+    pub compaction: bool,
+    pub thinking: bool,
+}
+
+impl Default for PluginStates {
+    fn default() -> Self {
+        Self {
+            tool_guard: true,
+            anti_loop: true,
+            compaction: true,
+            thinking: true,
+        }
+    }
+}
 
 /// 파이프라인 실행 중 각 레이어 간에 공유되는 컨텍스트
 #[derive(Debug, Clone)]
@@ -58,6 +80,8 @@ pub trait PayloadFilter: Send + Sync {
 /// 등록된 필터들을 A ➔ B ➔ C 순서로 통과시키는 파이프라인 실행기
 pub struct RequestPipeline {
     filters: Vec<Box<dyn PayloadFilter>>,
+    /// 런타임 플러그인 토글 상태 (Tauri 트레이/HTTP API에서 변경 가능)
+    states: Arc<Mutex<PluginStates>>,
 }
 
 impl RequestPipeline {
@@ -71,6 +95,40 @@ impl RequestPipeline {
                 Box::new(UniversalToolGuardFilter),
                 Box::new(AntiLoopGuardFilter),
             ],
+            states: Arc::new(Mutex::new(PluginStates::default())),
+        }
+    }
+
+    /// 필터 이름에 해당하는 플러그인 on/off 설정
+    /// 반환값: 적용 성공 여부 (알 수 없는 플러그인이면 false)
+    pub fn set_plugin(&self, name: &str, enabled: bool) -> bool {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match name {
+            "tool_guard" => states.tool_guard = enabled,
+            "anti_loop" => states.anti_loop = enabled,
+            "compaction" => states.compaction = enabled,
+            "thinking" => states.thinking = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    /// 현재 플러그인 상태 스냅샷
+    pub fn plugin_states(&self) -> PluginStates {
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 필터 이름이 토글 상태에 따라 실행 대상인지 판단
+    fn is_filter_allowed(&self, filter_name: &str) -> bool {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match filter_name {
+            // 코어 라우팅은 항상 실행
+            "ModelRoute" => true,
+            "ThinkingNormalizer" => states.thinking,
+            "CompactionInterceptor" => states.compaction,
+            "UniversalToolGuard" => states.tool_guard,
+            "AntiLoopGuard" => states.anti_loop,
+            _ => true,
         }
     }
 
@@ -79,6 +137,10 @@ impl RequestPipeline {
         let mut ctx = PipelineContext::new(target_model);
 
         for filter in &self.filters {
+            if !self.is_filter_allowed(filter.name()) {
+                info!(target: "pipeline", "⏭️ Layer '{}' skipped (plugin disabled)", filter.name());
+                continue;
+            }
             if filter.is_enabled(&ctx, payload) {
                 if let Err(e) = filter.apply(&mut ctx, payload) {
                     error!(target: "pipeline", "❌ Layer '{}' execution failed: {}", filter.name(), e);
