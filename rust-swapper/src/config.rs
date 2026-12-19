@@ -90,7 +90,8 @@ pub struct Config {
     pub cjk_penalty_delta: String,
 
     /// Bearer 인증 키 (env `SWAPPER_API_KEY` > toml `[server] api_key`).
-    /// None이면 인증 미들웨어가 통과시킴.
+    /// 설정돼 있으면 발급 토큰과 동등하게 프록시 인증에 사용된다.
+    /// None이고 발급 토큰도 없을 때만 인증이 비활성이다.
     pub api_key: Option<String>,
 }
 

@@ -6,7 +6,9 @@
 proxy_port_main = 1234
 
 # Bearer auth key for proxy endpoints (env SWAPPER_API_KEY overrides).
-# Empty/omitted = auth disabled (local-only). /health, /status, /dashboard exempt.
+# When set, it is enforced like an issued API token (even with zero tokens).
+# Auth is disabled only when this is empty/omitted AND no tokens are issued.
+# /health, /status, /dashboard exempt.
 # api_key = "change-me"
 
 # Internal backend port for oMLX server
