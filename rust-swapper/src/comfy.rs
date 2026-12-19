@@ -14,12 +14,6 @@ pub fn build_workflow(
     input_dir: &Path,
 ) -> Result<Value, String> {
     if action == "t2i" || action == "generate" {
-        let template_path = workflows_dir.join("qwen_image_2_1_t2i.json");
-        let content = std::fs::read_to_string(&template_path)
-            .map_err(|e| format!("Failed to read t2i workflow template {:?}: {}", template_path, e))?;
-        let mut wf: Value = serde_json::from_str(&content)
-            .map_err(|e| format!("Invalid JSON in t2i template: {}", e))?;
-
         let prompt = params
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -32,8 +26,14 @@ pub fn build_workflow(
             .get("seed")
             .and_then(|v| v.as_i64())
             .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
-        let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
         let resolution = params.get("resolution").and_then(|v| v.as_i64()).unwrap_or(1024);
+
+        let template_path = workflows_dir.join("qwen_image_2_1_t2i.json");
+        let content = std::fs::read_to_string(&template_path)
+            .map_err(|e| format!("Failed to read t2i workflow template {:?}: {}", template_path, e))?;
+        let mut wf: Value = serde_json::from_str(&content)
+            .map_err(|e| format!("Invalid JSON in t2i template: {}", e))?;
+        let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
 
         if let Some(node5) = wf.get_mut("5").and_then(|v| v.get_mut("inputs")) {
             node5["prompt"] = json!(prompt);
@@ -69,6 +69,11 @@ pub fn build_workflow(
             let _ = std::fs::copy(&image_path, &dest_path);
         }
 
+        let seed = params
+            .get("seed")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
+
         let mut prompt = params
             .get("prompt")
             .and_then(|v| v.as_str())
@@ -82,10 +87,6 @@ pub fn build_workflow(
             .get("negative_prompt")
             .and_then(|v| v.as_str())
             .unwrap_or("blurry, ugly, distorted, noisy, artifacts");
-        let seed = params
-            .get("seed")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 2147483647) as i64);
         let steps = params.get("steps").and_then(|v| v.as_i64()).unwrap_or(14);
 
         if let Some(node4) = wf.get_mut("4").and_then(|v| v.get_mut("inputs")) {
@@ -105,6 +106,19 @@ pub fn build_workflow(
     } else {
         Err(format!("Unknown workflow action: {}. Supported: t2i, edit, raw", action))
     }
+}
+
+/// 워크플로 timeout 검증. 음수/NaN/과대 값을 그대로
+/// `Duration::from_secs_f64`에 넣으면 패닉하므로, 메인 모델을 내리기 전에
+/// 유한한 양수 범위(1..=3600초)로 제한한다.
+pub fn validate_timeout(value: Option<f64>) -> Result<f64, String> {
+    let timeout = value.unwrap_or(300.0);
+    if !timeout.is_finite() || !(1.0..=3600.0).contains(&timeout) {
+        return Err(format!(
+            "invalid timeout {timeout}: must be a finite number between 1 and 3600 seconds"
+        ));
+    }
+    Ok(timeout)
 }
 
 pub async fn execute_workflow(
@@ -151,7 +165,9 @@ pub async fn execute_workflow(
 
     // 2. 완료 감지 폴링 루프
     let start_time = tokio::time::Instant::now();
-    let timeout = Duration::from_secs_f64(timeout_secs);
+    // 패닉 금지: 검증되지 않은 값이 들어와도 에러로 반환한다.
+    let timeout = Duration::try_from_secs_f64(timeout_secs)
+        .map_err(|_| format!("invalid timeout: {timeout_secs}"))?;
     let history_url = format!("http://127.0.0.1:{}/history/{}", comfy_port, prompt_id);
 
     while start_time.elapsed() < timeout {
@@ -207,6 +223,16 @@ pub async fn execute_workflow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_timeout() {
+        assert_eq!(validate_timeout(None).unwrap(), 300.0);
+        assert_eq!(validate_timeout(Some(60.0)).unwrap(), 60.0);
+        assert_eq!(validate_timeout(Some(3600.0)).unwrap(), 3600.0);
+        for bad in [-1.0, 0.0, 0.5, 3600.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(validate_timeout(Some(bad)).is_err(), "timeout {bad} must be rejected");
+        }
+    }
 
     #[test]
     fn test_raw_workflow_passthrough() {

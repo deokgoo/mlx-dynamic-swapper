@@ -6,11 +6,8 @@ MANAGER_LOG="$HOME/.mlx-server/manager.log"
 MANAGER_ERR="$HOME/.mlx-server/manager.error.log"
 SERVER_LOG="$HOME/.mlx-server/server.log"
 SERVER_ERR="$HOME/.mlx-server/server.error.log"
-COMPACT_LOG="$HOME/.mlx-server/compaction.log"
-COMPACT_ERR="$HOME/.mlx-server/compaction.error.log"
 
 PORT_MAIN=1234
-PORT_COMPACT=1235
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -34,11 +31,7 @@ get_manager_pid() {
 }
 
 get_main_pid() {
-    pgrep -f "mlx.*\.server.*--port 18234" | head -n 1
-}
-
-get_compact_pid() {
-    pgrep -f "mlx.*\.server.*--port 18235" | head -n 1
+    pgrep -f "(omlx-server|omlx serve.*--port 18234|mlx.*\.server.*--port 18234)" | head -n 1
 }
 
 start_mlx() {
@@ -72,6 +65,8 @@ stop_mlx() {
     pkill -x "mlx-swapper" >/dev/null 2>&1
     pkill -f "mlx_manager.py" >/dev/null 2>&1
     pkill -f "mlx.*\.server" >/dev/null 2>&1
+    pkill -f "omlx-server" >/dev/null 2>&1
+    pkill -f "omlx serve" >/dev/null 2>&1
     sleep 1
 
     if ! is_running; then
@@ -80,6 +75,8 @@ stop_mlx() {
         pkill -9 -x "mlx-swapper" >/dev/null 2>&1
         pkill -9 -f "mlx_manager.py" >/dev/null 2>&1
         pkill -9 -f "mlx.*\.server" >/dev/null 2>&1
+        pkill -9 -f "omlx-server" >/dev/null 2>&1
+        pkill -9 -f "omlx serve" >/dev/null 2>&1
         echo -e "${YELLOW}✔ MLX Server force-killed. RAM freed.${NC}"
     fi
 }
@@ -98,7 +95,6 @@ status_mlx() {
         M_RAM_MB=$((M_RSS / 1024))
         echo -e "${BOLD}MLX Dynamic Swapper:${NC} ${GREEN}ONLINE${NC} (Engine: ${ENGINE}, PID: $M_PID, RAM: ${M_RAM_MB}MB)"
         echo -e "  Main Endpoint:                http://127.0.0.1:${PORT_MAIN}/v1"
-        echo -e "  Compactor:                    http://127.0.0.1:${PORT_COMPACT}/v1"
         echo ""
 
         # Try getting live active models from swapper API
@@ -114,18 +110,9 @@ status_mlx() {
         # Fallback to process search if API did not return model
         if [ -z "$ACTIVE_PID" ] || [ "$ACTIVE_PID" = "None" ] || [ "$ACTIVE_PID" = "0" ]; then
             PID_MAIN=$(get_main_pid)
-            PID_COMPACT=$(get_compact_pid)
             if [ -n "$PID_MAIN" ]; then
-                MAIN_CMD=$(ps -o args= -p "$PID_MAIN" 2>/dev/null)
-                if [[ "$MAIN_CMD" == *"DeepSeek"* ]]; then
-                    ACTIVE_NAME="DeepSeek-R1-Distill-Qwen-14B (Main, 18234)"
-                else
-                    ACTIVE_NAME="Qwen3.8-27B MTP (Main, 18234)"
-                fi
+                ACTIVE_NAME="Qwen4-35B-A3B oQ4e MTP (oMLX 0.8.5, 18234)"
                 ACTIVE_PID="$PID_MAIN"
-            elif [ -n "$PID_COMPACT" ]; then
-                ACTIVE_NAME="Gemma4-26B-A4B (Compactor, 18235)"
-                ACTIVE_PID="$PID_COMPACT"
             fi
         fi
 
@@ -137,7 +124,21 @@ status_mlx() {
         else
             echo -e "  ${BOLD}Active Model:${NC}       ${YELLOW}Standby (Swapping on demand)${NC}"
         fi
-        echo -e "  Auto-Swap Mode:     Active (Dynamically swapped between Main & Compactor)"
+        echo -e "  Auto-Swap Mode:     Active (Qwen4 Main ↔ ComfyUI on-demand)"
+
+        # CJK 페널티 상태 (mlx-swapper penalty status 출력 기반)
+        SWAPPER_BIN="$HOME/.mlx-server/bin/mlx-swapper"
+        if [ -x "$SWAPPER_BIN" ]; then
+            PEN_OUT=$("$SWAPPER_BIN" penalty status 2>/dev/null)
+            PEN_ENABLE=$(echo "$PEN_OUT" | sed -n 's/^enable *= *//p')
+            PEN_MODE=$(echo "$PEN_OUT" | sed -n 's/^mode *= *//p')
+            PEN_DELTA=$(echo "$PEN_OUT" | sed -n 's/^delta *= *//p')
+            if [ "$PEN_ENABLE" = "true" ]; then
+                echo -e "  CJK Penalty:         ${GREEN}ON${NC} (mode: ${PEN_MODE}, delta: ${PEN_DELTA})"
+            else
+                echo -e "  CJK Penalty:         ${YELLOW}OFF${NC}"
+            fi
+        fi
     else
         echo -e "Status: ${RED}OFFLINE${NC} (Ports free, RAM usage: 0MB)"
     fi
@@ -145,7 +146,7 @@ status_mlx() {
 
 logs_mlx() {
     echo -e "${CYAN}Tailing MLX Server & Manager logs (Ctrl+C to exit)...${NC}"
-    tail -f "$MANAGER_LOG" "$HOME/.mlx-server/main.log" "$HOME/.mlx-server/main.error.log" "$COMPACT_LOG"
+    tail -f "$MANAGER_LOG" "$HOME/.mlx-server/main.log" "$HOME/.mlx-server/main.error.log"
 }
 
 health_mlx() {
@@ -221,7 +222,6 @@ top_mlx() {
 
         # ── Model Matrix ────────────────────────────────────────────────
         local pid_main=$(get_main_pid)
-        local pid_compact=$(get_compact_pid)
         local pid_comfy=$(pgrep -f "ComfyUI/main.py" | head -n 1)
 
         echo -e " ${BOLD}MODEL & BACKEND MATRIX:${NC}"
@@ -230,37 +230,62 @@ top_mlx() {
         if [ -n "$pid_main" ]; then
             local main_rss=$(ps -o rss= -p "$pid_main" 2>/dev/null | tr -d ' ')
             local main_mb=$((main_rss / 1024))
-            echo -e "   [1] ${BOLD}Qwen3.8-27B-4bit + MTP${NC}    ${GREEN}● ACTIVE${NC}   (Port 1234/18234, PID: ${pid_main}, RAM: ${main_mb}MB)"
+            echo -e "   [1] ${BOLD}Qwen4-35B-A3B oQ4e MTP${NC}    ${GREEN}● ACTIVE${NC}   (Port 1234/18234, PID: ${pid_main}, RAM: ${main_mb}MB)"
         else
-            echo -e "   [1] Qwen3.8-27B-4bit + MTP    ${YELLOW}○ STANDBY${NC}  (Port 1234)"
-        fi
-
-        # Compact Model
-        if [ -n "$pid_compact" ]; then
-            local comp_rss=$(ps -o rss= -p "$pid_compact" 2>/dev/null | tr -d ' ')
-            local comp_mb=$((comp_rss / 1024))
-            echo -e "   [2] ${BOLD}Gemma-4-26B-A4B MoE${NC}       ${GREEN}● ACTIVE${NC}   (Port 1235/18235, PID: ${pid_compact}, RAM: ${comp_mb}MB)"
-        else
-            echo -e "   [2] Gemma-4-26B-A4B MoE       ${YELLOW}○ STANDBY${NC}  (Port 1235 on-demand)"
+            echo -e "   [1] Qwen4-35B-A3B oQ4e MTP    ${YELLOW}○ STANDBY${NC}  (Port 1234)"
         fi
 
         # ComfyUI
         if [ -n "$pid_comfy" ]; then
             local comfy_rss=$(ps -o rss= -p "$pid_comfy" 2>/dev/null | tr -d ' ')
             local comfy_mb=$((comfy_rss / 1024))
-            echo -e "   [3] ${BOLD}ComfyUI Qwen-Image 2.1${NC}    ${GREEN}● ACTIVE${NC}   (Port 8188, PID: ${pid_comfy}, RAM: ${comfy_mb}MB)"
+            echo -e "   [2] ${BOLD}ComfyUI Qwen-Image 2.1${NC}    ${GREEN}● ACTIVE${NC}   (Port 8188, PID: ${pid_comfy}, RAM: ${comfy_mb}MB)"
         else
-            echo -e "   [3] ComfyUI Qwen-Image 2.1    ${YELLOW}○ STANDBY${NC}  (Port 8188 on-demand)"
+            echo -e "   [2] ComfyUI Qwen-Image 2.1    ${YELLOW}○ STANDBY${NC}  (Port 8188 on-demand)"
         fi
 
         echo -e "${BOLD}----------------------------------------------------------------------${NC}"
-        echo -e " • ${BOLD}Thinking Config:${NC}  ${CYAN}Balanced medium${NC} (~200 tokens, 1.5s latency)"
-        echo -e " • ${BOLD}Acceleration:${NC}     ${CYAN}MTP Speculative Decoding${NC} (~43.7 tok/s, 81% accepted)"
+        echo -e " • ${BOLD}Thinking Config:${NC}  ${CYAN}Balanced low/medium${NC} (Qwen4 effort normalized)"
+        echo -e " • ${BOLD}Acceleration:${NC}     ${CYAN}oMLX 0.8.5 Lightning MTP + PLE SSD Offload${NC} (~129-149 tok/s)"
         echo -e " • ${BOLD}Zero-OOM Swapper:${NC} Active (Mutual exclusion lock via Rust)"
         echo -e "${BOLD}======================================================================${NC}"
         echo -e " ${YELLOW}Press Ctrl+C to exit${NC}"
         sleep 1
     done
+}
+
+engine_mlx() {
+    local target="$1"
+    if [ -z "$target" ] || [ "$target" = "status" ]; then
+        local st
+        st=$(curl -s --max-time 2 "http://127.0.0.1:${PORT_MAIN}/status" 2>/dev/null)
+        if [ -n "$st" ]; then
+            local be name
+            be=$(echo "$st" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("active_backend","unknown"))' 2>/dev/null)
+            name=$(echo "$st" | python3 -c 'import sys,json; d=json.load(sys.stdin); m=d.get("active_models",[]); print(m[0].get("name","standby") if m else "standby")' 2>/dev/null)
+            echo -e "${BOLD}Active Engine:${NC} ${CYAN}${be}${NC} (${name})"
+            echo "Engine: omlx (Qwen4-35B-A3B oQ4e MTP + Vision)"
+        else
+            echo -e "${RED}MLX Swapper is OFFLINE.${NC}"
+            return 1
+        fi
+        return 0
+    fi
+
+    case "$target" in
+        omlx|qwen4)
+            echo -e "${CYAN}Switching Main Engine to omlx (Qwen4-35B-A3B oQ4e MTP + Vision)...${NC}"
+            curl -s --max-time 120 -X POST "http://127.0.0.1:${PORT_MAIN}/v1/system/switch-engine" \
+                -H "Content-Type: application/json" \
+                -d '{"engine":"omlx"}'
+            echo ""
+            status_mlx
+            ;;
+        *)
+            echo "Usage: mlx engine {status|omlx}"
+            return 1
+            ;;
+    esac
 }
 
 case "$1" in
@@ -291,8 +316,32 @@ case "$1" in
         echo -e "${GREEN}🚀 Opening MLX Swapper React Dashboard...${NC}"
         open "http://127.0.0.1:1234/dashboard/"
         ;;
+    engine|backend)
+        engine_mlx "$2"
+        ;;
+    penalty)
+        SWAPPER="$HOME/.mlx-server/bin/mlx-swapper"
+        if [ -x "$SWAPPER" ]; then
+            "$SWAPPER" penalty "$2"
+        else
+            echo "(mlx-swapper binary not found: $SWAPPER)"
+            exit 1
+        fi
+        ;;
+    help|-h|--help)
+        echo "Usage: mlx {start|stop|restart|status|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
+        echo ""
+        SWAPPER="$HOME/.mlx-server/bin/mlx-swapper"
+        if [ -x "$SWAPPER" ]; then
+            "$SWAPPER" help
+        else
+            echo "(mlx-swapper binary not found: $SWAPPER)"
+            exit 1
+        fi
+        ;;
     *)
-        echo "Usage: mlx {start|stop|restart|status|health|logs|top|dashboard}"
+        echo "Usage: mlx {start|stop|restart|status|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
+        echo "Run 'mlx help' for details."
         exit 1
         ;;
 esac
