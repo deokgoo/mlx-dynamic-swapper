@@ -33,7 +33,8 @@ const CLOSE_TAG: &str = concat!("</th", "ink>");
 #[derive(Debug, Default)]
 pub struct ThinkTagScrubber {
     pending: String,
-    in_think: bool,
+    /// think 블록 중첩 깊이. 0이면 본문, 1 이상이면 추론 블록 안.
+    depth: usize,
 }
 
 impl ThinkTagScrubber {
@@ -48,32 +49,53 @@ impl ThinkTagScrubber {
         let mut out = String::new();
 
         loop {
-            if self.in_think {
-                match self.pending.find(CLOSE_TAG) {
-                    Some(pos) => {
-                        // 블록 전체(여는 태그~닫는 태그) 제거
-                        self.pending.drain(..pos + CLOSE_TAG.len());
-                        self.in_think = false;
+            let open_pos = self.pending.find(OPEN_TAG);
+            let close_pos = self.pending.find(CLOSE_TAG);
+
+            if self.depth > 0 {
+                // 추론 블록 안: 중첩 여는 태그는 깊이를 올리고, 닫는 태그는
+                // 깊이를 내린다. 바깥 닫는 태그를 만나야 본문으로 복귀한다.
+                match (open_pos, close_pos) {
+                    (Some(o), Some(c)) if o < c => {
+                        self.pending.drain(..o + OPEN_TAG.len());
+                        self.depth += 1;
                         continue;
                     }
-                    None => break, // 스트림 끝까지 보류 (flush에서 처리)
+                    (_, Some(c)) => {
+                        self.pending.drain(..c + CLOSE_TAG.len());
+                        self.depth -= 1;
+                        continue;
+                    }
+                    (Some(o), None) => {
+                        self.pending.drain(..o + OPEN_TAG.len());
+                        self.depth += 1;
+                        continue;
+                    }
+                    (None, None) => {
+                        // 태그가 없으면 전부 추론이므로 버리되, 태그의
+                        // 접두사일 수 있는 꼬리만 다음 청크까지 보류한다
+                        // (무제한 누적·재탐색 방지).
+                        let hold = partial_tag_suffix_len(&self.pending);
+                        let split = self.pending.len() - hold;
+                        self.pending.drain(..split);
+                        break;
+                    }
                 }
             }
 
-            // 여는/닫는 태그 중 먼저 나오는 것을 처리 (고아 닫는 태그도 제거 —
-            // 짝 없는 </th>가 본문에 남으면 MDX 파싱 실패를 유발한다)
-            let open_pos = self.pending.find(OPEN_TAG);
-            let close_pos = self.pending.find(CLOSE_TAG);
+            // 본문: 여는/닫는 태그 중 먼저 나오는 것을 처리 (고아 닫는 태그도
+            // 제거 — 짝 없는 </th>가 본문에 남으면 MDX 파싱 실패를 유발한다.
+            // 단, 태그 앞 본문은 보존한다).
             match (open_pos, close_pos) {
                 (Some(o), Some(c)) if c < o => {
-                    // 고아 닫는 태그: 제거만 하고 상태 변화 없음
+                    out.push_str(&self.pending[..c]);
                     self.pending.drain(..c + CLOSE_TAG.len());
                     continue;
                 }
                 (Some(o), _) => {
                     out.push_str(&self.pending[..o]);
                     self.pending.drain(..o + OPEN_TAG.len());
-                    self.in_think = true;
+                    self.depth = 1;
                     continue;
                 }
                 (None, Some(c)) => {
@@ -97,10 +119,10 @@ impl ThinkTagScrubber {
 
     /// 스트림 종료 시 호출. 미완 태그 블록은 폐기, 그 외 꼬리는 그대로 방출.
     pub fn flush(&mut self) -> String {
-        if self.in_think {
+        if self.depth > 0 {
             // 닫히지 않은 블록: 남은 전체를 추론으로 간주하고 제거
             self.pending.clear();
-            self.in_think = false;
+            self.depth = 0;
             return String::new();
         }
         std::mem::take(&mut self.pending)
@@ -184,13 +206,14 @@ pub fn scrub_choice_contents(value: &mut Value) -> bool {
 /// SSE 스트림을 감싸는 스크럽 스트림.
 ///
 /// - 라인 버퍼로 청크 경계와 무관하게 `data:` 라인을 완성시킨다.
-/// - JSON을 파싱해 `choices[0].delta.content`를 상태기 스크러버에
+/// - JSON을 파싱해 모든 `choices[].delta.content`를 choice별 상태기 스크러버에
 ///   태워 교체된 JSON으로 재직렬화해 보낸다.
 /// - `[DONE]`, `event:`, `id:` 등 비데이터 라인은 그대로 통과.
 /// - JSON 파싱 실패 라인은 원본 그대로 통과 (손상 방지).
 pub struct SseScrubStream<S> {
     inner: S,
-    scrubber: ThinkTagScrubber,
+    /// choice 인덱스별 스크러버 (n>1 응답에서 choices[1..] 누출 방지).
+    scrubbers: Vec<ThinkTagScrubber>,
     line_buf: Vec<u8>,
     finished: bool,
 }
@@ -202,10 +225,17 @@ where
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            scrubber: ThinkTagScrubber::new(),
+            scrubbers: Vec::new(),
             line_buf: Vec::new(),
             finished: false,
         }
+    }
+
+    fn scrubber_for(&mut self, index: usize) -> &mut ThinkTagScrubber {
+        if self.scrubbers.len() <= index {
+            self.scrubbers.resize_with(index + 1, ThinkTagScrubber::new);
+        }
+        &mut self.scrubbers[index]
     }
 
     /// 완성된 한 라인을 스크럽한다. 개행은 포함하지 않는다.
@@ -228,39 +258,52 @@ where
 
         let mut modified = false;
 
-        // delta.content (문자열) 상태기 스크럽
-        let delta_content = value
-            .pointer("/choices/0/delta/content")
-            .and_then(|c| c.as_str().map(|s| s.to_string()));
+        // 모든 choice의 delta.content를 choice별 상태기로 스크럽 (n>1 누출 방지)
+        let choice_count = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        for pos in 0..choice_count {
+            let idx = value
+                .pointer(&format!("/choices/{pos}/index"))
+                .and_then(|v| v.as_u64())
+                .filter(|i| *i < 1024)
+                .map(|i| i as usize)
+                .unwrap_or(pos);
 
-        if let Some(text) = delta_content {
-            let safe = self.scrubber.feed(&text);
-            if safe != text {
-                if let Some(c) = value.pointer_mut("/choices/0/delta/content") {
-                    *c = json!(safe);
-                    modified = true;
+            let delta_content = value
+                .pointer(&format!("/choices/{pos}/delta/content"))
+                .and_then(|c| c.as_str().map(|s| s.to_string()));
+            if let Some(text) = delta_content {
+                let safe = self.scrubber_for(idx).feed(&text);
+                if safe != text {
+                    if let Some(c) = value.pointer_mut(&format!("/choices/{pos}/delta/content")) {
+                        *c = json!(safe);
+                        modified = true;
+                    }
                 }
             }
-        }
 
-        // finish_reason이 도착하면 보류 중이던 정상 텍스트 꼬리를 안전하게 방출
-        let has_finish_reason = value
-            .pointer("/choices/0/finish_reason")
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
-        if has_finish_reason {
-            let tail = self.scrubber.flush();
-            if !tail.is_empty() {
-                if let Some(delta) = value
-                    .pointer_mut("/choices/0/delta")
-                    .and_then(|d| d.as_object_mut())
-                {
-                    let merged = match delta.get("content").and_then(|c| c.as_str()) {
-                        Some(existing) => format!("{existing}{tail}"),
-                        None => tail,
-                    };
-                    delta.insert("content".to_string(), json!(merged));
-                    modified = true;
+            // finish_reason이 도착하면 보류 중이던 정상 텍스트 꼬리를 방출
+            let has_finish_reason = value
+                .pointer(&format!("/choices/{pos}/finish_reason"))
+                .map(|v| !v.is_null())
+                .unwrap_or(false);
+            if has_finish_reason {
+                let tail = self.scrubber_for(idx).flush();
+                if !tail.is_empty() {
+                    if let Some(delta) = value
+                        .pointer_mut(&format!("/choices/{pos}/delta"))
+                        .and_then(|d| d.as_object_mut())
+                    {
+                        let merged = match delta.get("content").and_then(|c| c.as_str()) {
+                            Some(existing) => format!("{existing}{tail}"),
+                            None => tail,
+                        };
+                        delta.insert("content".to_string(), json!(merged));
+                        modified = true;
+                    }
                 }
             }
         }
@@ -304,7 +347,8 @@ where
                         out.extend_from_slice(&self.process_line(&line));
                         out.push(b'\n');
                     }
-                    let tail = self.scrubber.flush();
+                    let tail: String =
+                        self.scrubbers.iter_mut().map(|s| s.flush()).collect();
                     if !tail.is_empty() {
                         warn!(target: "scrub", "SSE stream ended with pending scrubber state");
                     }
@@ -498,5 +542,47 @@ mod tests {
         let v2: Value = serde_json::from_str(out2.strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(v2["choices"][0]["delta"]["content"], "<t");
         assert_eq!(v2["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn test_orphan_close_before_open_preserves_leading_text() {
+        // 차단 4 재현: 고아 닫는 태그 앞 본문이 소실되면 안 된다
+        let input = format!("hello {CLOSE} world {OPEN}secret{CLOSE} tail");
+        assert_eq!(strip_think_tags(&input), "hello  world  tail");
+    }
+
+    #[test]
+    fn test_nested_think_fully_removed() {
+        // 차단 4 재현: 중첩 think는 바깥 닫는 태그까지 제거되어야 한다
+        let input = format!("a {OPEN}outer {OPEN}inner{CLOSE} still-secret {CLOSE} b");
+        assert_eq!(strip_think_tags(&input), "a  b");
+    }
+
+    #[test]
+    fn test_streaming_split_orphan_close_and_nested() {
+        // 태그가 청크 경계로 쪼개진 고아 닫는 태그
+        let mut s = ThinkTagScrubber::new();
+        assert_eq!(s.feed("hello </thi"), "hello ");
+        assert_eq!(s.feed("nk> world"), " world");
+        assert_eq!(s.flush(), "");
+
+        // 쪼개진 중첩 여는 태그
+        let mut s = ThinkTagScrubber::new();
+        assert_eq!(s.feed(&format!("a {OPEN}outer <thi")), "a ");
+        assert_eq!(s.feed(&format!("nk>inner{CLOSE} still-secret {CLOSE} b")), " b");
+        assert_eq!(s.flush(), "");
+    }
+
+    #[test]
+    fn test_sse_scrubs_all_choices() {
+        let dummy = futures_util::stream::empty::<Result<Bytes, reqwest::Error>>();
+        let mut s = SseScrubStream::new(dummy);
+        let line = format!(
+            r#"data: {{"choices":[{{"delta":{{"content":"가 {OPEN}추론{CLOSE} 나"}},"index":0}},{{"delta":{{"content":"다 {OPEN}추론{CLOSE} 라"}},"index":1}}]}}"#
+        );
+        let out = String::from_utf8(s.process_line(line.as_bytes())).unwrap();
+        let v: Value = serde_json::from_str(out.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["content"], "가  나");
+        assert_eq!(v["choices"][1]["delta"]["content"], "다  라");
     }
 }
