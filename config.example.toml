@@ -5,10 +5,15 @@
 # Proxy listening port
 proxy_port_main = 1234
 
-# Bearer auth key for proxy endpoints (env SWAPPER_API_KEY overrides).
-# When set, it is enforced like an issued API token (even with zero tokens).
+# Bearer auth keys for proxy endpoints (env SWAPPER_API_KEY overrides).
+# Use an array for multiple keys. A single string is also accepted
+# (backward compatible; comma-separated strings work too).
+# The env var is a plain string, so separate multiple keys with commas there:
+#   SWAPPER_API_KEY="key1,key2"
+# When set, keys are enforced like issued API tokens (even with zero tokens).
 # Auth is disabled only when this is empty/omitted AND no tokens are issued.
 # /health, /status, /dashboard exempt.
+# api_key = ["change-me", "change-me-too"]
 # api_key = "change-me"
 
 # Internal backend port for oMLX server

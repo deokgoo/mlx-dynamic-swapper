@@ -22,8 +22,33 @@ pub struct ServerSection {
     pub prefill_step_size: Option<String>,
     pub thinking_budget: Option<String>,
     pub main_backend: Option<String>,
-    /// Bearer 인증 키. None/빈 문자열이면 인증 비활성(로컬 전용).
-    pub api_key: Option<String>,
+    /// Bearer 인증 키. 문자열 배열이 정식 형태이며, 단일 문자열도 받는다
+    /// (하위호환, 문자열은 콤마 구분도 허용). None/빈 값이면 인증 비활성(로컬 전용).
+    pub api_key: Option<ApiKeyValue>,
+}
+
+/// TOML `[server] api_key` 값: 단일 문자열 또는 문자열 배열.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ApiKeyValue {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl ApiKeyValue {
+    /// 키 목록으로 정규화한다. 배열 항목은 그대로(trim/빈 항목 제거만),
+    /// 단일 문자열은 콤마 구분 다중 키도 허용한다(기존 설정 마이그레이션).
+    pub fn into_keys(self) -> Vec<String> {
+        match self {
+            ApiKeyValue::Single(raw) => parse_api_keys(Some(&raw)),
+            ApiKeyValue::Multiple(keys) => keys
+                .iter()
+                .map(|key| key.trim())
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -89,10 +114,25 @@ pub struct Config {
     pub cjk_penalty_mode: String,
     pub cjk_penalty_delta: String,
 
-    /// Bearer 인증 키 (env `SWAPPER_API_KEY` > toml `[server] api_key`).
-    /// 설정돼 있으면 발급 토큰과 동등하게 프록시 인증에 사용된다.
-    /// None이고 발급 토큰도 없을 때만 인증이 비활성이다.
-    pub api_key: Option<String>,
+    /// Bearer 인증 키 목록 (env `SWAPPER_API_KEY` > toml `[server] api_key`).
+    /// toml은 문자열 배열이 정식 형태, env는 콤마 구분. trim된 형태로 보관한다.
+    /// 비어 있지 않으면 발급 토큰과 동등하게 프록시 인증에 사용된다.
+    /// 비어 있고 발급 토큰도 없을 때만 인증이 비활성이다.
+    pub api_keys: Vec<String>,
+}
+
+/// 콤마 구분 api_key 원본 값을 키 목록으로 분할한다.
+/// 각 항목은 trim하고 빈 항목은 버린다. 전부 빈 항목이면 빈 목록(미설정 취급).
+pub fn parse_api_keys(raw: Option<&str>) -> Vec<String> {
+    raw.map(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn expand_tilde(path_str: &str, home: &Path) -> PathBuf {
@@ -261,12 +301,15 @@ impl Config {
             .or(cjk.delta)
             .unwrap_or_else(|| "-5.0".to_string());
 
-        // 7. Bearer 인증 키 (터널 외부 노출 방지용). 빈 문자열은 미설정 취급.
-        let api_key = std::env::var("SWAPPER_API_KEY")
-            .ok()
-            .or_else(|| srv.api_key.clone())
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
+        // 7. Bearer 인증 키 (터널 외부 노출 방지용).
+        // toml은 문자열 배열이 정식 형태(단일 문자열 하위호환),
+        // env는 문자열일 수밖에 없어 콤마 구분을 쓴다.
+        // env가 설정돼 있으면 toml보다 우선한다(전부 빈 항목이어도 마찬가지).
+        // 빈 항목만 있으면 미설정 취급.
+        let api_keys = match std::env::var("SWAPPER_API_KEY") {
+            Ok(raw) => parse_api_keys(Some(&raw)),
+            Err(_) => srv.api_key.clone().map(|value| value.into_keys()).unwrap_or_default(),
+        };
 
         Self {
             python_bin,
@@ -289,7 +332,72 @@ impl Config {
             cjk_penalty_enabled,
             cjk_penalty_mode,
             cjk_penalty_delta,
-            api_key,
+            api_keys,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_api_keys, TomlConfig};
+
+    fn toml_api_keys(content: &str) -> Vec<String> {
+        let parsed: TomlConfig = toml::from_str(content).expect("toml must parse");
+        parsed
+            .server
+            .and_then(|server| server.api_key)
+            .map(|value| value.into_keys())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn toml_api_key_array() {
+        assert_eq!(
+            toml_api_keys("[server]\napi_key = [\"key1\", \"key2\"]\n"),
+            vec!["key1", "key2"]
+        );
+        assert_eq!(
+            toml_api_keys("[server]\napi_key = [\" key1 \", \"\", \"key2\"]\n"),
+            vec!["key1", "key2"]
+        );
+        assert!(toml_api_keys("[server]\napi_key = []\n").is_empty());
+        assert!(toml_api_keys("[server]\napi_key = [\"\", \" \"]\n").is_empty());
+    }
+
+    #[test]
+    fn toml_api_key_single_string_backward_compat() {
+        assert_eq!(
+            toml_api_keys("[server]\napi_key = \"only-key\"\n"),
+            vec!["only-key"]
+        );
+        // 기존 콤마 구분 문자열 설정도 계속 동작한다(마이그레이션).
+        assert_eq!(
+            toml_api_keys("[server]\napi_key = \"key1, key2\"\n"),
+            vec!["key1", "key2"]
+        );
+        assert!(toml_api_keys("[server]\n").is_empty());
+    }
+
+    #[test]
+    fn parse_api_keys_single() {
+        assert_eq!(parse_api_keys(Some("only-key")), vec!["only-key"]);
+        assert_eq!(parse_api_keys(Some("  only-key  ")), vec!["only-key"]);
+    }
+
+    #[test]
+    fn parse_api_keys_comma_separated() {
+        assert_eq!(parse_api_keys(Some("key1,key2")), vec!["key1", "key2"]);
+        assert_eq!(parse_api_keys(Some("key1, key2")), vec!["key1", "key2"]);
+        assert_eq!(
+            parse_api_keys(Some(" key1 ,, key2 ,")),
+            vec!["key1", "key2"]
+        );
+    }
+
+    #[test]
+    fn parse_api_keys_empty_is_unset() {
+        assert!(parse_api_keys(None).is_empty());
+        assert!(parse_api_keys(Some("")).is_empty());
+        assert!(parse_api_keys(Some(",, ,")).is_empty());
     }
 }

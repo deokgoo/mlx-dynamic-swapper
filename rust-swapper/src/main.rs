@@ -89,6 +89,14 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     ha.iter().zip(hb.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// 제공된 키가 config 키 목록 중 하나와 일치하는지 검사한다.
+/// 첫 일치에서 단락하지 않고 전부 비교해 OR로 합친다(타이밍 누출 방지).
+fn config_key_authorized(provided: &str, config_keys: &[String]) -> bool {
+    config_keys
+        .iter()
+        .fold(false, |acc, key| acc | constant_time_eq(provided, key))
+}
+
 /// 백엔드 문자열을 정규화합니다 (단일 메인 백엔드: "omlx").
 fn normalize_backend(_raw: &str) -> &'static str {
     "omlx"
@@ -445,14 +453,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!("* 🚨 ALL proxy requests will be rejected with 401 until fixed.");
             warn!("* 🚨 Repair or delete the file, then restart the daemon.");
             warn!("********************************************************");
-        } else if !store.has_tokens()
-            && config
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .is_none()
-        {
+        } else if !store.has_tokens() && config.api_keys.is_empty() {
             warn!("********************************************************");
             warn!("* ⚠️  WARNING: No API tokens issued and no config api_key — proxy auth is DISABLED.");
             warn!("* ⚠️  Server is bound to 0.0.0.0 (reachable from the network).");
@@ -1232,7 +1233,8 @@ async fn handle_main_proxy(
     body: axum::body::Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     // -1. API 키 인증. 발급된 토큰이 있거나 config.api_key(SWAPPER_API_KEY/
-    // [server] api_key)가 설정돼 있으면 강제한다. api_key를 조용히 무시하면
+    // [server] api_key, 다중 키 허용)가 설정돼 있으면 강제한다.
+    // api_key를 조용히 무시하면
     // 기존 설정으로 인증을 켰다고 믿는 사용자가 무방비가 되므로(차단 1),
     // api_key는 토큰과 동등한 자격으로 취급한다.
     {
@@ -1246,20 +1248,15 @@ async fn handle_main_proxy(
                     .to_string(),
             ));
         }
-        let config_key = state
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty());
-        if store.has_tokens() || config_key.is_some() {
+        let config_keys = &state.config.api_keys;
+        if store.has_tokens() || !config_keys.is_empty() {
             let provided = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
             let authorized = match provided {
                 Some(key) => {
-                    config_key.is_some_and(|ck| constant_time_eq(key, ck))
+                    config_key_authorized(key, config_keys)
                         || matches!(store.verify(key), Ok(Some(_)))
                 }
                 None => false,
@@ -1447,7 +1444,7 @@ mod http_tests {
 
     fn setup_test_app() -> AppState {
         let mut conf = Config::from_env();
-        conf.api_key = None;
+        conf.api_keys = Vec::new();
         let init_backend = normalize_backend(&conf.main_backend).to_string();
         AppState {
             config: conf.clone(),
@@ -1978,7 +1975,7 @@ mod http_tests {
     #[tokio::test]
     async fn test_config_api_key_enforced_with_zero_tokens() {
         let (mut state, path) = state_with_temp_store();
-        state.config.api_key = Some("config-secret".to_string());
+        state.config.api_keys = vec!["config-secret".to_string()];
 
         let resp = create_main_router(state.clone())
             .oneshot(proxy_request("/v1/chat/completions", None))
@@ -1991,6 +1988,53 @@ mod http_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "wrong key must be rejected");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 다중 config 키: 각 키는 통과하고(백엔드 다운이라 401만 아니면 됨),
+    /// 오답과 콤마로 이은 통째 문자열은 401이어야 한다.
+    #[tokio::test]
+    async fn test_multiple_config_api_keys() {
+        let (mut state, path) = state_with_temp_store();
+        state.config.api_keys = crate::config::parse_api_keys(Some("key1, key2,,"));
+
+        for key in ["key1", "key2"] {
+            let resp = create_main_router(state.clone())
+                .oneshot(proxy_request("/v1/chat/completions", Some(key)))
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{key} must be authorized"
+            );
+        }
+        for key in ["wrong-key", "key1,key2", "key1, key2"] {
+            let resp = create_main_router(state.clone())
+                .oneshot(proxy_request("/v1/chat/completions", Some(key)))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{key:?} must be rejected"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 전부 빈 항목인 api_key는 미설정 취급: 토큰도 없으면 인증 비활성.
+    #[tokio::test]
+    async fn test_all_empty_config_api_keys_is_unset() {
+        let (mut state, path) = state_with_temp_store();
+        state.config.api_keys = crate::config::parse_api_keys(Some(",, ,"));
+        assert!(state.config.api_keys.is_empty());
+
+        let resp = create_main_router(state)
+            .oneshot(proxy_request("/v1/chat/completions", None))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_file(&path);
     }
 
