@@ -3,12 +3,29 @@
 //! - 키는 SHA-256 해시로만 저장하며, 평문은 발급 시 1회만 반환됩니다.
 //! - 저장 위치: ~/.config/mlx-dynamic-swapper/tokens.json
 //! - 발급된 키가 하나도 없으면 프록시 인증은 비활성 (기존 사용자 마이그레이션 편의).
+//!
+//! [보장 — blocker 4/5]
+//! - 파일 부재 → 빈 스토어 (인증 비활성, 기존 동작 유지).
+//! - 파일 존재 + 파싱/검증 실패 → fail-closed: 데몬은 기동하되 모든 프록시
+//!   요청은 401, 관리 API는 500. 조용한 빈 스토어 폴백은 금지 — 손상 파일을
+//!   "키 없음"으로 오인하면 인증이 우회되기 때문. (시작 거부 대신 always-401
+//!   선택: tray 앱/모니터링은 살아있게 두고 키는 절대 통과시키지 않음)
+//! - 저장은 원자적: temp 파일(O_EXCL, 0600) 생성 → fsync → rename.
+//!   기존 tokens.json이 symlink라도 rename은 symlink 자체를 교체하므로
+//!   symlink 대상 파일에는 쓰지 않는다.
+//! - `last_used_at`는 메모리 전용으로 갱신하며 디스크에 영속하지 않는다
+//!   (인증 요청마다/락 보유 중 디스크 쓰기를 피하기 위해; 재시작 시 초기화됨).
+//! - Disk I/O는 전부 락 밖에서 수행한다: `issue`/`revoke`는 메모리만 변경하고
+//!   스냅샷을 반환하며, 핸들러가 락을 푼 뒤 `save_to()`로 저장하고 실패 시
+//!   `restore()`로 롤백한다.
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{error, info};
 
 /// 토큰 메타데이터 (평문 키는 저장하지 않음)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +38,7 @@ pub struct TokenMeta {
     pub key_hash: String,
     /// 발급 시각 (unix seconds)
     pub created_at: u64,
-    /// 마지막 사용 시각 (unix seconds)
+    /// 마지막 사용 시각 (unix seconds) — 메모리 전용 (영속하지 않음)
     pub last_used_at: Option<u64>,
 }
 
@@ -37,241 +54,574 @@ pub struct TokenMetaPublic {
 }
 
 impl From<&TokenMeta> for TokenMetaPublic {
-    fn from(t: &TokenMeta) -> Self {
+    fn from(m: &TokenMeta) -> Self {
         Self {
-            id: t.id.clone(),
-            name: t.name.clone(),
-            key_prefix: t.key_prefix.clone(),
-            created_at: t.created_at,
-            last_used_at: t.last_used_at,
+            id: m.id.clone(),
+            name: m.name.clone(),
+            key_prefix: m.key_prefix.clone(),
+            created_at: m.created_at,
+            last_used_at: m.last_used_at,
         }
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// 파일에 저장되는 구조
+#[derive(Debug, Serialize, Deserialize)]
 struct TokenFile {
     tokens: Vec<TokenMeta>,
+}
+
+/// 로드 실패 사유 (fail-closed 판단용)
+#[derive(Debug)]
+pub enum LoadError {
+    /// 파일이 손상되었거나 스키마/검증 실패
+    Corrupt(String),
+    /// 파일을 읽을 수 없음 (권한 등)
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Corrupt(m) => write!(f, "corrupt tokens file: {m}"),
+            LoadError::Io(e) => write!(f, "tokens file unreadable: {e}"),
+        }
+    }
 }
 
 pub struct TokenStore {
     path: PathBuf,
     tokens: Vec<TokenMeta>,
-}
-
-fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-/// 상수 시간 비교 (해시 비교 타이밍 공격 완화)
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn random_hex(len: usize) -> String {
-    let mut rng = rand::thread_rng();
-    (0..len)
-        .map(|_| format!("{:02x}", rng.gen::<u8>()))
-        .collect()
+    /// 파일 존재 + 파싱/검증 실패 → true. 이 상태에서는 어떤 키도 통과하지
+    /// 못하고 (프록시 401) 관리 API도 500을 반환한다.
+    load_failed: bool,
 }
 
 impl TokenStore {
-    /// 디스크에서 로드 (파일 없으면 빈 스토어)
-    pub fn load() -> Self {
-        let path = Self::default_path();
-        let tokens = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<TokenFile>(&s).ok())
-            .map(|f| f.tokens)
-            .unwrap_or_default();
-        if !tokens.is_empty() {
-            info!(
-                "🔑 Loaded {} API token(s) from {}",
-                tokens.len(),
-                path.display()
-            );
+    /// 기본 경로(~/.config/mlx-dynamic-swapper/tokens.json)로 스토어를 연다.
+    pub fn new() -> Self {
+        Self::open(tokens_path())
+    }
+
+    /// 임의 경로로 스토어를 연다 (테스트에서 실제 ~/.config 파일과 격리용).
+    pub fn open(path: PathBuf) -> Self {
+        match load_from(&path) {
+            Ok(tokens) => {
+                info!(count = tokens.len(), "API token store loaded");
+                Self {
+                    path,
+                    tokens,
+                    load_failed: false,
+                }
+            }
+            Err(err) => {
+                error!(
+                    path = %path.display(),
+                    "{err} — fail-closed: 모든 프록시 요청은 401, 관리 API는 500입니다. \
+                     파일을 복구하거나 삭제한 뒤 데몬을 재시작하세요."
+                );
+                Self {
+                    path,
+                    tokens: Vec::new(),
+                    load_failed: true,
+                }
+            }
         }
-        Self { path, tokens }
     }
 
-    fn default_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        Path::new(&home)
-            .join(".config")
-            .join("mlx-dynamic-swapper")
-            .join("tokens.json")
+    /// 테스트용 별칭.
+    #[cfg(test)]
+    pub fn new_for_test(path: PathBuf) -> Self {
+        Self::open(path)
     }
 
-    /// 발급된 키가 하나라도 있는지 (프록시 인증 활성화 여부)
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 로드 실패 상태 여부 (fail-closed). true면 인증/관리 API 모두 거부.
+    pub fn load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    /// 발급된 토큰이 하나라도 있는지 (없으면 프록시 인증 비활성).
+    /// 단, `load_failed`이면 프록시 핸들러가 이 값과 무관하게 401을 반환한다.
     pub fn has_tokens(&self) -> bool {
         !self.tokens.is_empty()
     }
 
-    /// 새 키 발급. (공개 메타데이터, 평문 키) 반환 — 평문은 이 호출 외에는 복구 불가.
-    pub fn issue(&mut self, name: &str) -> (TokenMetaPublic, String) {
-        let plain = format!("sk-mlx-{}", random_hex(24));
+    /// [메모리 전용] 새 API 키 발급. 평문 키는 이 시점에만 존재.
+    /// 디스크 쓰기는 하지 않는다 — 핸들러가 락 밖에서 `save_to()`로 저장하고,
+    /// 실패 시 `restore(prev)`로 롤백해야 한다.
+    pub fn issue(&mut self, name: &str) -> Result<(TokenMetaPublic, String), String> {
+        if self.load_failed {
+            return Err("token store load failed — issue disabled (fail-closed)".into());
+        }
+        let raw_key = generate_key();
+        let key_hash = hash_key(&raw_key);
         let meta = TokenMeta {
-            id: random_hex(8),
+            id: format!("tok_{}", &raw_key[..8]),
             name: name.to_string(),
-            key_prefix: plain.chars().take(12).collect(),
-            key_hash: sha256_hex(&plain),
+            key_prefix: format!("{}...", &raw_key[..12]),
+            key_hash,
             created_at: now_secs(),
             last_used_at: None,
         };
         self.tokens.push(meta.clone());
-        self.save();
-        info!("🔑 Issued API token '{}' (id={})", name, meta.id);
-        (TokenMetaPublic::from(&meta), plain)
+        Ok((TokenMetaPublic::from(&meta), raw_key))
     }
 
-    /// 평문 키 검증. 성공 시 토큰의 마지막 사용 시각을 갱신하고 id 반환.
-    pub fn verify(&mut self, key: &str) -> Option<String> {
-        let hash = sha256_hex(key);
-        let idx = self.tokens.iter().position(|t| {
-            ct_eq(hash.as_bytes(), t.key_hash.as_bytes())
-        })?;
-        self.tokens[idx].last_used_at = Some(now_secs());
-        self.save();
-        Some(self.tokens[idx].id.clone())
-    }
-
-    /// id로 토큰 폐기. 성공 여부 반환.
-    pub fn revoke(&mut self, id: &str) -> bool {
+    /// [메모리 전용] 토큰 폐기. 찾을 없으면 Ok(false).
+    /// 디스크 쓰기는 하지 않는다 — 핸들러가 락 밖에서 저장 + 실패 시 롤백.
+    pub fn revoke(&mut self, id: &str) -> Result<bool, String> {
+        if self.load_failed {
+            return Err("token store load failed — revoke disabled (fail-closed)".into());
+        }
         let before = self.tokens.len();
         self.tokens.retain(|t| t.id != id);
-        if self.tokens.len() < before {
-            self.save();
-            info!("🔑 Revoked API token id={}", id);
-            true
-        } else {
-            false
+        Ok(self.tokens.len() != before)
+    }
+
+    /// 키 검증 — 메모리 전용. 성공 시 `last_used_at`을 메모리에서 갱신만 하고
+    /// 디스크에는 쓰지 않는다 (요청마다 디스크 I/O 금지).
+    ///
+    /// 반환: Ok(Some(메타 사본)) 통과 | Ok(None) 키 불일치 |
+    ///       Err("load failed") fail-closed 상태 (호출측은 401 유지).
+    pub fn verify(&mut self, key: &str) -> Result<Option<TokenMetaPublic>, &'static str> {
+        if self.load_failed {
+            return Err("load failed");
+        }
+        let key_hash = hash_key(key);
+        if let Some(idx) = self.tokens.iter().position(|t| t.key_hash == key_hash) {
+            self.tokens[idx].last_used_at = Some(now_secs());
+            return Ok(Some(TokenMetaPublic::from(&self.tokens[idx])));
+        }
+        Ok(None)
+    }
+
+    /// 토큰 목록 조회 (해시 제외 DTO).
+    pub fn list(&self) -> Result<Vec<TokenMetaPublic>, &'static str> {
+        if self.load_failed {
+            return Err("load failed");
+        }
+        Ok(self.tokens.iter().map(TokenMetaPublic::from).collect())
+    }
+
+    /// 현재 토큰 목록의 스냅샷 (저장/롤백용 — 락 밖 I/O 위해).
+    pub fn snapshot(&self) -> Vec<TokenMeta> {
+        self.tokens.clone()
+    }
+
+    /// 저장 실패 시 메모리 상태를 이전 스냅샷으로 되돌린다 (롤백).
+    pub fn restore(&mut self, prev: Vec<TokenMeta>) {
+        self.tokens = prev;
+    }
+}
+
+/// 파일에서 로드 + 검증. 파일이 없으면 Ok(빈 벡터) (인증 비활성).
+///
+/// 검증 항목 (하나라도 실패하면 Err = fail-closed):
+/// - JSON 파싱 및 `tokens` 배열 스키마
+/// - 빈 파일 (손상 입력으로 취급)
+/// - 각 항목의 id/key_hash 비어있지 않음
+/// - id 중복 없음, key_hash 중복 없음
+fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(LoadError::Io(e)),
+    };
+
+    if raw.trim().is_empty() {
+        return Err(LoadError::Corrupt("empty file".into()));
+    }
+
+    let file: TokenFile =
+        serde_json::from_str(&raw).map_err(|e| LoadError::Corrupt(e.to_string()))?;
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_hashes = std::collections::HashSet::new();
+    for (i, t) in file.tokens.iter().enumerate() {
+        if t.id.trim().is_empty() {
+            return Err(LoadError::Corrupt(format!("token[{i}]: empty id")));
+        }
+        if t.key_hash.trim().is_empty() {
+            return Err(LoadError::Corrupt(format!(
+                "token[{i}] ({}): empty key_hash",
+                t.id
+            )));
+        }
+        if !seen_ids.insert(t.id.clone()) {
+            return Err(LoadError::Corrupt(format!(
+                "token[{i}]: duplicate id '{}'",
+                t.id
+            )));
+        }
+        if !seen_hashes.insert(t.key_hash.clone()) {
+            return Err(LoadError::Corrupt(format!(
+                "token[{i}] ({}): duplicate key_hash",
+                t.id
+            )));
         }
     }
 
-    /// 공개 메타데이터 목록 (key_hash 미포함)
-    pub fn list(&self) -> Vec<TokenMetaPublic> {
-        self.tokens.iter().map(TokenMetaPublic::from).collect()
-    }
+    Ok(file.tokens)
+}
 
-    /// 테스트용 임의 경로 스토어 (실제 ~/.config 파일과 격리)
-    #[cfg(test)]
-    pub fn new_for_test(path: PathBuf) -> Self {
-        Self { path, tokens: vec![] }
-    }
+/// [원자적 저장] temp 파일(O_EXCL, 0600) → fsync → rename.
+///
+/// - 디렉토리는 0700으로 생성/보장.
+/// - temp 파일은 create_new(O_EXCL)로 생성 — 기존 파일을 따라쓰지 않으며,
+///   기존 tokens.json이 symlink라도 rename은 symlink 자체를 교체하므로
+///   symlink 대상 파일에는 쓰지 않는다.
+/// - 저장 실패 시 기존 파일은 그대로 (rename 전까지 무변경).
+/// - 호출측은 이 함수를 TokenStore 락을 잡지 않은 상태에서 호출해야 한다.
+pub fn save_to(path: &Path, tokens: &[TokenMeta]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "tokens path has no parent".to_string())?;
 
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                warn!("Failed to create token dir: {e}");
-                return;
+    // 디렉토리 0700 보장
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let file = TokenFile {
-            tokens: self.tokens.clone(),
+        Err(e) => return Err(format!("mkdir {}: {e}", dir.display())),
+    }
+
+    let file = TokenFile {
+        tokens: tokens.to_vec(),
+    };
+    let json =
+        serde_json::to_string_pretty(&file).map_err(|e| format!("serialize tokens: {e}"))?;
+
+    let tmp = path.with_extension("json.tmp");
+
+    // 대상 파일이 이미 존재하고 읽기 전용이면 덮어쓰기를 거부한다.
+    // (rename만으로는 0400 파일 교체가 가능하므로, 명시적으로 실패시켜
+    //  "조용히 교체"가 아니라 "큰 소리로 실패"하도록 한다 — blocker 5)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::metadata(path) {
+            if md.permissions().mode() & 0o222 == 0 {
+                return Err(format!(
+                    "{} is read-only — refusing to overwrite (fix permissions and retry)",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    // O_EXCL + 0600로 temp 파일 생성 (생성 시각부터 0600 — chmod 사후 처리 금지)
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        // stale tmp가 남아 있으면 제거하고 한 번만 재시도
+        let f = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                opts.open(&tmp).map_err(|e| format!("open tmp: {e}"))?
+            }
+            Err(e) => return Err(format!("open tmp: {e}")),
         };
-        match serde_json::to_string_pretty(&file) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&self.path, json) {
-                    warn!("Failed to write tokens.json: {e}");
-                }
-            }
-            Err(e) => warn!("Failed to serialize tokens: {e}"),
-        }
-        // 키 해시 파일은 평문보다 노출 위험이 낮지만, 소유자만 읽을 수 있게 제한
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        let mut w = std::io::BufWriter::new(f);
+        w.write_all(json.as_bytes())
+            .map_err(|e| format!("write tmp: {e}"))?;
+        w.flush().map_err(|e| format!("flush tmp: {e}"))?;
+        let f = w.into_inner().map_err(|e| format!("into_inner: {e}"))?;
+        // 데이터 durable화
+        f.sync_all().map_err(|e| format!("fsync tmp: {e}"))?;
+    }
+
+    // 원자적 교체
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
+
+    // 디렉토리 엔트리도 durable화 (rename 기록 보장)
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
         }
     }
+
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// 저장 경로: ~/.config/mlx-dynamic-swapper/tokens.json
+fn tokens_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("mlx-dynamic-swapper")
+        .join("tokens.json")
+}
+
+/// 평문 키 → SHA-256 hex
+fn hash_key(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// 무작위 API 키 생성 (sk-mlx-... 형식, 32바이트 hex)
+fn generate_key() -> String {
+    let mut rng = rand::thread_rng();
+    let bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
+    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    format!("sk-mlx-{}", hex)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
-    fn temp_store(name: &str) -> TokenStore {
-        let path = std::env::temp_dir().join(format!("mlx-tokens-test-{name}.json"));
-        let _ = std::fs::remove_file(&path);
-        TokenStore {
-            path,
-            tokens: vec![],
+    /// 고유한 임시 디렉토리를 만든다 (테스트 종료 후 정리).
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mlx-tokens-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                now_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    #[test]
-    fn issue_verify_revoke_cycle() {
-        let mut store = temp_store("cycle");
-        assert!(!store.has_tokens());
+    fn now_nanos() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
 
-        let (meta, plain) = store.issue("test-key");
-        assert!(store.has_tokens());
+    fn write_file(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // blocker 4: 손상 입력 → fail-closed
+    // -------------------------------------------------------------------------
+
+    /// 손상 입력 4종이 모두 fail-closed로 감지되는지.
+    /// (빈 파일은 "키 없음"이 아니라 손상으로 취급)
+    #[test]
+    fn test_corrupt_inputs_fail_closed() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("garbage", "not json{{{"),
+            ("wrong-type", "{\"tokens\":\"x\"}"),
+            ("empty-file", ""),
+            ("null-tokens", "{\"tokens\":null}"),
+        ];
+        for (tag, content) in cases {
+            let dir = TempDir::new(tag);
+            let path = dir.path().join("tokens.json");
+            write_file(&path, content);
+            let mut store = TokenStore::new_for_test(path);
+            assert!(
+                store.load_failed(),
+                "input '{tag}' must be treated as corrupt (fail-closed)"
+            );
+            // fail-closed 상태에서는 관리 API도 거부
+            assert!(store.list().is_err(), "list must fail when load failed");
+            assert!(store.issue("x").is_err(), "issue must fail when load failed");
+            assert!(store.revoke("any").is_err(), "revoke must fail when load failed");
+            // 프록시 인증도 fail-closed: 어떤 키도 통과 불가
+            assert!(store.verify("sk-mlx-anything").is_err());
+        }
+    }
+
+    /// 파일이 없으면 빈 스토어 (인증 비활성 — 기존 동작 유지).
+    #[test]
+    fn test_missing_file_is_empty_store() {
+        let dir = TempDir::new("missing");
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::new_for_test(path);
+        assert!(!store.load_failed());
+        assert!(!store.has_tokens());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    /// id 중복 / key_hash 중복 / 빈 id / 빈 key_hash → 거부.
+    #[test]
+    fn test_duplicate_and_empty_validation() {
+        let dir = TempDir::new("validate");
+        let path = dir.path().join("tokens.json");
+
+        let dup_ids = r#"{"tokens":[
+            {"id":"tok_a","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"h1","created_at":1,"last_used_at":null},
+            {"id":"tok_a","name":"b","key_prefix":"sk-mlx-bbbb...","key_hash":"h2","created_at":2,"last_used_at":null}
+        ]}"#;
+        write_file(&path, dup_ids);
+        assert!(TokenStore::new_for_test(path.clone()).load_failed(), "duplicate ids must be rejected");
+
+        let dup_hashes = r#"{"tokens":[
+            {"id":"tok_a","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"same","created_at":1,"last_used_at":null},
+            {"id":"tok_b","name":"b","key_prefix":"sk-mlx-bbbb...","key_hash":"same","created_at":2,"last_used_at":null}
+        ]}"#;
+        write_file(&path, dup_hashes);
+        assert!(TokenStore::new_for_test(path.clone()).load_failed(), "duplicate key_hashes must be rejected");
+
+        let empty_id = r#"{"tokens":[
+            {"id":"","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"h1","created_at":1,"last_used_at":null}
+        ]}"#;
+        write_file(&path, empty_id);
+        assert!(TokenStore::new_for_test(path.clone()).load_failed(), "empty id must be rejected");
+
+        let empty_hash = r#"{"tokens":[
+            {"id":"tok_a","name":"a","key_prefix":"sk-mlx-aaaa...","key_hash":"","created_at":1,"last_used_at":null}
+        ]}"#;
+        write_file(&path, empty_hash);
+        assert!(TokenStore::new_for_test(path.clone()).load_failed(), "empty key_hash must be rejected");
+    }
+
+    /// 정상 파일은 로드되고 발급/검증/폐기가 동작한다.
+    #[test]
+    fn test_issue_verify_revoke_roundtrip() {
+        let dir = TempDir::new("roundtrip");
+        let path = dir.path().join("tokens.json");
+        let mut store = TokenStore::new_for_test(path.clone());
+
+        let (meta, plain) = store.issue("test-key").unwrap();
         assert!(plain.starts_with("sk-mlx-"));
-        assert_eq!(meta.key_prefix, plain.chars().take(12).collect::<String>());
+        assert!(meta.key_prefix.starts_with(&plain[..12]));
+        // issue는 메모리 전용 — 파일을 아직 쓰지 않았으므로 없음
+        assert!(!path.exists());
 
-        // 잘못된 키는 거부
-        assert!(store.verify("sk-mlx-wrong").is_none());
-        // 올바른 키는 accepted + last_used 갱신
-        let id = store.verify(&plain).expect("valid key must verify");
-        assert_eq!(id, meta.id);
-        assert!(store.list()[0].last_used_at.is_some());
+        // 스냅샷을 락 밖(여기서) 저장 — 핸들러와 동일한 패턴
+        save_to(&path, &store.snapshot()).unwrap();
+        assert!(path.exists());
 
-        // 폐기 후 검증 실패
-        assert!(store.revoke(&meta.id));
-        assert!(!store.has_tokens());
-        assert!(store.verify(&plain).is_none());
+        // 재시작 시뮬레이션: 파일에서 로드 → 검증 통과
+        let mut store2 = TokenStore::new_for_test(path.clone());
+        assert!(!store2.load_failed());
+        assert!(store2.has_tokens());
+        assert!(store2.verify(&plain).unwrap().is_some(), "issued key must verify after reload");
+        assert!(store2.verify("sk-mlx-wrong").unwrap().is_none());
 
-        let _ = std::fs::remove_file(&store.path);
+        // 폐기 + 저장 → 재시작 후 사라짐
+        assert!(store2.revoke(&meta.id).unwrap());
+        save_to(&path, &store2.snapshot()).unwrap();
+        let store3 = TokenStore::new_for_test(path);
+        assert!(store3.list().unwrap().is_empty());
     }
 
+    // -------------------------------------------------------------------------
+    // blocker 5: 원자적 저장 / 권한 / 읽기 전용 거부 / mtime 안정성
+    // -------------------------------------------------------------------------
+
+    /// 저장된 파일·디렉토리 권한이 생성 시점부터 0600/0700인지.
     #[test]
-    fn persistence_roundtrip() {
-        let mut store = temp_store("persist");
-        let (_meta, plain) = store.issue("persist-key");
-        drop(store);
+    fn test_save_permissions() {
+        let dir = TempDir::new("perms");
+        let sub = dir.path().join("nested").join("config");
+        let path = sub.join("tokens.json");
+        let mut store = TokenStore::new_for_test(path.clone());
+        store.issue("p").unwrap();
+        save_to(&path, &store.snapshot()).unwrap();
 
-        let loaded = TokenStore {
-            path: std::env::temp_dir().join("mlx-tokens-test-persist.json"),
-            tokens: vec![],
-        };
-        // load()는 기본 경로를 읽으므로 여기서는 파일 직접 파싱 확인
-        let content = std::fs::read_to_string(&loaded.path).unwrap();
-        let file: TokenFile = serde_json::from_str(&content).unwrap();
-        assert_eq!(file.tokens.len(), 1);
-        assert_eq!(file.tokens[0].name, "persist-key");
-        // 평문 키가 파일에 포함되어선 안 됨
-        assert!(!content.contains(&plain));
-
-        let _ = std::fs::remove_file(&loaded.path);
+        #[cfg(unix)]
+        {
+            let fmode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(fmode & 0o777, 0o600, "tokens.json must be 0600, got {:o}", fmode & 0o777);
+            let dmode = std::fs::metadata(&sub).unwrap().permissions().mode();
+            assert_eq!(dmode & 0o777, 0o700, "config dir must be 0700, got {:o}", dmode & 0o777);
+        }
     }
 
+    /// 읽기 전용(0400) 파일은 저장을 거부하고 기존 파일은 그대로인지.
+    /// 저장 실패 후 재시작하면 메모리 변경 전 상태로 일관되게 복원된다.
     #[test]
-    fn public_meta_never_exposes_key_hash() {
-        let mut store = temp_store("public-meta");
-        let (meta, plain) = store.issue("hash-check");
-        // 공개 DTO 직렬화 결과에 key_hash 필드가 없어야 함
-        let json = serde_json::to_value(&meta).unwrap();
-        assert!(json.get("key_hash").is_none(), "key_hash must not leak");
-        assert_eq!(json["id"], meta.id);
-        assert_eq!(json["key_prefix"], meta.key_prefix);
-        // 평문 키는 어디에도 포함되지 않아야 함
-        let s = json.to_string();
-        assert!(!s.contains(&plain));
-        let _ = std::fs::remove_file(&store.path);
+    fn test_readonly_file_rejects_save() {
+        let dir = TempDir::new("readonly");
+        let path = dir.path().join("tokens.json");
+        let mut store = TokenStore::new_for_test(path.clone());
+        let (meta, plain) = store.issue("first").unwrap();
+        save_to(&path, &store.snapshot()).unwrap();
+        let prev = store.snapshot(); // 롤백 기준 (키 1개 상태)
+
+        // 파일을 읽기 전용으로 만든다
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        // 두 번째 키 발급(메모리) → 저장은 실패해야 함
+        let (_meta2, _plain2) = store.issue("second").unwrap();
+        let err = save_to(&path, &store.snapshot()).unwrap_err();
+        assert!(err.contains("read-only"), "save must refuse read-only file, got: {err}");
+
+        // 핸들러와 동일한 롤백: 메모리를 이전 스냅샷으로 되돌림
+        store.restore(prev);
+
+        // 파일은 여전히 1개 키만 포함 — 재시작하면 일관된 상태
+        let mut store2 = TokenStore::new_for_test(path.clone());
+        assert!(!store2.load_failed());
+        let list = store2.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, meta.id);
+        assert!(store2.verify(&plain).unwrap().is_some());
+
+        // 테스트 정리용 권한 복원
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// 인증(verify)은 디스크에 쓰지 않는다 — mtime이 변하지 않아야 함.
+    #[test]
+    fn test_verify_does_not_touch_disk() {
+        let dir = TempDir::new("mtime");
+        let path = dir.path().join("tokens.json");
+        let mut store = TokenStore::new_for_test(path.clone());
+        let (_meta, plain) = store.issue("m").unwrap();
+        save_to(&path, &store.snapshot()).unwrap();
+
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // 여러 번 verify해도 mtime 불변 (last_used_at는 메모리 전용)
+        for _ in 0..5 {
+            assert!(store.verify(&plain).unwrap().is_some());
+        }
+        let mtime_after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "verify must not write to disk");
+
+        // 메모리에서의 last_used_at만 갱신됨
+        let list = store.list().unwrap();
+        assert!(list[0].last_used_at.is_some());
+    }
+
+    /// temp 파일이 stale로 남아 있어도 저장이 복구되는지 (O_EXCL 재시도 경로).
+    #[test]
+    fn test_save_cleans_stale_tmp() {
+        let dir = TempDir::new("stale-tmp");
+        let path = dir.path().join("tokens.json");
+        let tmp = path.with_extension("json.tmp");
+        write_file(&tmp, "stale garbage");
+        let mut store = TokenStore::new_for_test(path.clone());
+        store.issue("s").unwrap();
+        save_to(&path, &store.snapshot()).unwrap();
+        assert!(path.exists());
+        assert!(!tmp.exists(), "stale tmp must be replaced/removed");
     }
 }

@@ -87,7 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         current_main_model: Arc::new(Mutex::new(initial_main_model.clone())),
         pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
         token_stats: Arc::new(Mutex::new(TokenStats::default())),
-        token_store: Arc::new(Mutex::new(tokens::TokenStore::load())),
+        token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
     };
 
     // 3. 서버 시작 시 Main 모델 자동 기동
@@ -127,13 +127,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // blocker 2: API 키가 0개인데 0.0.0.0에 바인딩된 상태 → 강력한 시작 경고.
     // (바인딩 기본값 변경은 PR 범위 밖 — 결정 필요 항목으로 PR 본문에 명시)
-    if !state.token_store.lock().await.has_tokens() {
-        warn!("********************************************************");
-        warn!("* ⚠️  WARNING: No API tokens issued — proxy auth is DISABLED.");
-        warn!("* ⚠️  Servers are bound to 0.0.0.0 (reachable from the network).");
-        warn!("* ⚠️  Issue a key from the tray app, or via localhost:");
-        warn!("*      POST /v1/system/tokens");
-        warn!("********************************************************");
+    // blocker 4: 토큰 파일 손상 시(fail-closed) 모든 프록시 요청이 401이므로
+    // 시작 로그에 강한 오류를 남긴다 (TokenStore::open에서 error! 로깅됨).
+    {
+        let store = state.token_store.lock().await;
+        if store.load_failed() {
+            warn!("********************************************************");
+            warn!("* 🚨 ERROR: tokens.json is corrupt/unreadable — FAIL-CLOSED mode.");
+            warn!("* 🚨 ALL proxy requests will be rejected with 401 until fixed.");
+            warn!("* 🚨 Repair or delete the file, then restart the daemon.");
+            warn!("********************************************************");
+        } else if !store.has_tokens() {
+            warn!("********************************************************");
+            warn!("* ⚠️  WARNING: No API tokens issued — proxy auth is DISABLED.");
+            warn!("* ⚠️  Servers are bound to 0.0.0.0 (reachable from the network).");
+            warn!("* ⚠️  Issue a key from the tray app, or via localhost:");
+            warn!("*      POST /v1/system/tokens");
+            warn!("********************************************************");
+        }
     }
 
     // 7. 메인 및 컴팩트 서버 동시 실행 + Graceful Shutdown
@@ -456,9 +467,19 @@ async fn control_plane_guard(
 }
 
 /// [List Tokens] 발급된 토큰 메타데이터 목록 (평문 키·해시는 포함되지 않음)
-async fn list_tokens(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_tokens(State(state): State<AppState>) -> axum::response::Response {
     let store = state.token_store.lock().await;
-    Json(json!({ "tokens": store.list() }))
+    match store.list() {
+        Ok(tokens) => Json(json!({ "tokens": tokens })).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "status": "error",
+                "message": "token store failed to load (corrupt file) — see daemon log; refusing to serve token list (fail-closed)"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -467,6 +488,9 @@ struct IssueTokenRequest {
 }
 
 /// [Issue Token] 새 API 키 발급 — 평문 키는 이 응답에서 1회만 표시
+///
+/// 저장 정책(blocker 5): 메모리 변경은 락 안에서, 디스크 쓰기는 락 밖에서
+/// 수행하고, 실패 시 메모리를 이전 스냅샷으로 롤백한 뒤 500을 반환한다.
 async fn issue_token(
     State(state): State<AppState>,
     Json(req): Json<IssueTokenRequest>,
@@ -475,26 +499,96 @@ async fn issue_token(
         .name
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("key-{}", std::process::id()));
-    let mut store = state.token_store.lock().await;
-    let (meta, plain) = store.issue(name.trim());
+
+    // 1) 락 안에서 메모리 변경 + 스냅샷/경로 확보
+    let (result, snapshot, prev, path) = {
+        let mut store = state.token_store.lock().await;
+        let prev = store.snapshot();
+        let path = store.path().to_path_buf();
+        match store.issue(name.trim()) {
+            Ok((meta, plain)) => (Ok((meta, plain)), store.snapshot(), prev, path),
+            Err(e) => (Err(e), prev.clone(), prev, path),
+        }
+    }; // 락 해제
+
+    let (meta, plain) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": e })),
+            )
+                .into_response()
+        }
+    };
+
+    // 2) 락 밖에서 원자적 저장 — 실패 시 롤백 + 500
+    if let Err(e) = tokens::save_to(&path, &snapshot) {
+        let mut store = state.token_store.lock().await;
+        store.restore(prev);
+        drop(store);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "status": "error",
+                "message": format!("failed to persist token (in-memory change rolled back): {e}")
+            })),
+        )
+            .into_response();
+    }
+
     Json(json!({ "status": "success", "token": plain, "meta": meta })).into_response()
 }
 
-/// [Revoke Token] id로 토큰 폐기
+/// [Revoke Token] id로 토큰 폐기 (issue_token과 동일한 저장/롤백 정책)
 async fn revoke_token(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    let mut store = state.token_store.lock().await;
-    if store.revoke(&id) {
-        Json(json!({ "status": "success", "revoked": id })).into_response()
-    } else {
-        (
+    let (found, snapshot, prev, path) = {
+        let mut store = state.token_store.lock().await;
+        let prev = store.snapshot();
+        let path = store.path().to_path_buf();
+        match store.revoke(&id) {
+            Ok(found) => (Ok(found), store.snapshot(), prev, path),
+            Err(e) => (Err(e), prev.clone(), prev, path),
+        }
+    }; // 락 해제
+
+    let found = match found {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": e })),
+            )
+                .into_response()
+        }
+    };
+
+    if !found {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({ "status": "error", "message": format!("token not found: {id}") })),
         )
-            .into_response()
+            .into_response();
     }
+
+    if let Err(e) = tokens::save_to(&path, &snapshot) {
+        let mut store = state.token_store.lock().await;
+        store.restore(prev);
+        drop(store);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "status": "error",
+                "message": format!("failed to persist revoke (in-memory change rolled back): {e}")
+            })),
+        )
+            .into_response();
+    }
+
+    Json(json!({ "status": "success", "revoked": id })).into_response()
 }
 
 /// 스왑 카운트 증가
@@ -798,14 +892,31 @@ async fn handle_main_proxy(
     // -1. API 키 인증 (발급된 토큰이 있을 때만 강제 — 마이그레이션 편의)
     {
         let mut store = state.token_store.lock().await;
+        // fail-closed(blocker 4): tokens.json이 손상/판독 불가면 어떤 키도
+        // 통과시키지 않는다 (조용한 "키 없음" 폴백으로 인증 우회 금지).
+        if store.load_failed() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "token store corrupted — authentication unavailable (fail-closed); see daemon log"
+                    .to_string(),
+            ));
+        }
         if store.has_tokens() {
             let provided = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
             match provided {
-                Some(key) if store.verify(key).is_some() => {}
-                _ => {
+                Some(key) => match store.verify(key) {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        return Err((
+                            StatusCode::UNAUTHORIZED,
+                            "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
+                        ))
+                    }
+                },
+                None => {
                     return Err((
                         StatusCode::UNAUTHORIZED,
                         "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
@@ -967,14 +1078,31 @@ async fn handle_compact_proxy(
     // 0. API 키 인증 (발급된 토큰이 있을 때만 강제)
     {
         let mut store = state.token_store.lock().await;
+        // fail-closed(blocker 4): tokens.json이 손상/판독 불가면 어떤 키도
+        // 통과시키지 않는다 (조용한 "키 없음" 폴백으로 인증 우회 금지).
+        if store.load_failed() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "token store corrupted — authentication unavailable (fail-closed); see daemon log"
+                    .to_string(),
+            ));
+        }
         if store.has_tokens() {
             let provided = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
             match provided {
-                Some(key) if store.verify(key).is_some() => {}
-                _ => {
+                Some(key) => match store.verify(key) {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        return Err((
+                            StatusCode::UNAUTHORIZED,
+                            "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
+                        ))
+                    }
+                },
+                None => {
                     return Err((
                         StatusCode::UNAUTHORIZED,
                         "invalid or missing API key (Authorization: Bearer <key>)".to_string(),
@@ -1093,7 +1221,7 @@ mod http_tests {
             current_main_model: Arc::new(Mutex::new(conf.model_main_path.clone())),
             pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
             token_stats: Arc::new(Mutex::new(TokenStats::default())),
-            token_store: Arc::new(Mutex::new(tokens::TokenStore::load())),
+            token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
         }
     }
 
@@ -1322,5 +1450,114 @@ mod http_tests {
         assert!(v["token"].as_str().unwrap().starts_with("sk-mlx-"));
         assert!(v["meta"].get("key_hash").is_none(), "key_hash must not leak");
         let _ = std::fs::remove_file(&path);
+    }
+
+    // -------------------------------------------------------------------------
+    // blocker 4: 손상 토큰 파일 → fail-closed HTTP 동작 테스트
+    // -------------------------------------------------------------------------
+
+    /// 손상된 tokens.json이 있으면 프록시 인증이 fail-closed:
+    /// 어떤 키(혹은 키 없이)로도 프록시 요청이 통과하지 못한다 (401).
+    #[tokio::test]
+    async fn test_corrupt_token_file_proxy_fail_closed() {
+        let mut state = setup_test_app();
+        let path = std::env::temp_dir().join(format!(
+            "mlx-tokens-corrupt-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        write_corrupt_file(&path, "not json{{{");
+        state.token_store = Arc::new(Mutex::new(tokens::TokenStore::new_for_test(path.clone())));
+        let app = create_main_router(state);
+
+        // 키 없이도 401 (손상 상태에서는 인증 자체가 비활성 불가)
+        let resp = app
+            .clone()
+            .oneshot(proxy_request("http://localhost/v1/chat/completions", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 임의 키로도 401
+        let resp = app
+            .oneshot(proxy_request(
+                "http://localhost/v1/chat/completions",
+                Some("sk-mlx-fake"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 손상 상태에서는 관리 API(list/issue/revoke)도 500을 반환한다.
+    #[tokio::test]
+    async fn test_corrupt_token_file_management_500() {
+        let mut state = setup_test_app();
+        let path = std::env::temp_dir().join(format!(
+            "mlx-tokens-corrupt-mgmt-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        write_corrupt_file(&path, "{\"tokens\":\"x\"}");
+        state.token_store = Arc::new(Mutex::new(tokens::TokenStore::new_for_test(path.clone())));
+        let app = create_main_router(state);
+
+        let resp = app
+            .clone()
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/tokens")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(json!({ "name": "x" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn write_corrupt_file(path: &std::path::Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// 프록시(fallback) 대상 요청 — 인증 블록에서 401을 반환해야 하므로
+    /// 라우팅 이전 단계에서 거부된다.
+    fn proxy_request(uri: &str, bearer: Option<&str>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(HOST, "localhost:1234")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        if let Some(key) = bearer {
+            b = b.header("authorization", format!("Bearer {key}"));
+        }
+        b.body(Body::from(
+            json!({ "model": "test", "messages": [] }).to_string(),
+        ))
+        .unwrap()
     }
 }
