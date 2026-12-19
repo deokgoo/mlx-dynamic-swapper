@@ -12,9 +12,6 @@ tokio = { version = "1.38", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 
-[dev-dependencies]
-tower = { version = "0.4", features = ["util"] }
-
 # 비동기 HTTP 클라이언트 (Python의 httpx.AsyncClient 역할)
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
@@ -38,3 +35,7 @@ nix = { version = "0.29", features = ["signal", "process"] }
 # 로깅 및 트레이싱 (Python의 print/logging 역할)
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# 테스트에서 axum 라우터에 oneshot 요청을 주입할 때만 사용
+tower = { version = "0.4", features = ["util"] }
