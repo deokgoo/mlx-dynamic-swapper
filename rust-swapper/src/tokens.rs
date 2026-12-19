@@ -303,6 +303,18 @@ fn load_from(path: &Path) -> Result<LoadedTokens, LoadError> {
                 t.id
             )));
         }
+        // 후속 2 (PR #19): key_hash 중복 검사는 id rescue 분기보다 먼저 수행한다.
+        // rescue 분기의 continue가 이 검사를 스킵하면 "중복 id + 중복 해시"나
+        // "rescue된 항목의 해시가 다른 항목과 중복"인 파일이 정상 로드되어,
+        // 한쪽을 revoke해도 같은 키가 살아남는다. 중복 해시는 id 중복 여부와
+        // 무관하게 Corrupt(fail-closed)다.
+        if !seen_hashes.insert(t.key_hash.clone()) {
+            // key_hash 중복은 랜덤 키에서는 발생 불가 → 진짜 손상 취급.
+            return Err(LoadError::Corrupt(format!(
+                "token[{i}] ({}): duplicate key_hash",
+                t.id
+            )));
+        }
         if !seen_ids.insert(t.id.clone()) {
             // blocker A 복구 경로: id 중복은 옛 포맷(키 접두어 파생)의 엔트로피
             // 결함에서 발생한 legitimate 데이터다. 해시가 멀쩡하면 키 자체는
@@ -324,13 +336,6 @@ fn load_from(path: &Path) -> Result<LoadedTokens, LoadError> {
             file.tokens[i].id = repaired;
             rescued += 1;
             continue;
-        }
-        if !seen_hashes.insert(t.key_hash.clone()) {
-            // key_hash 중복은 랜덤 키에서는 발생 불가 → 진짜 손상 취급.
-            return Err(LoadError::Corrupt(format!(
-                "token[{i}] ({}): duplicate key_hash",
-                t.id
-            )));
         }
     }
 
@@ -896,6 +901,79 @@ mod tests {
         }
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// 후속 2 (PR #19): 중복 id와 겹쳐도 중복 key_hash 검사가 스킵되지 않는다.
+    /// 중복 해시는 id 중복 여부와 무관하게 Corrupt(fail-closed)다.
+    #[test]
+    fn test_duplicate_hash_with_duplicate_id_fails_closed() {
+        fn meta(id: &str, hash: &str) -> TokenMeta {
+            TokenMeta {
+                id: id.to_string(),
+                name: "n".to_string(),
+                key_prefix: "sk-mlx-aaaa...".to_string(),
+                key_hash: hash.to_string(),
+                created_at: 1,
+                last_used_at: None,
+            }
+        }
+        let cases: Vec<(&str, Vec<TokenMeta>)> = vec![
+            // 중복 id + 중복 해시 (rescue 분기가 해시 검사를 스킵하던 케이스)
+            (
+                "dup-id-dup-hash",
+                vec![meta("tok_a", "same"), meta("tok_a", "same")],
+            ),
+            // rescue된 항목의 해시가 세 번째 항목과 중복
+            (
+                "rescued-hash-dup-third",
+                vec![
+                    meta("tok_a", "h1"),
+                    meta("tok_a", "h2"),
+                    meta("tok_b", "h2"),
+                ],
+            ),
+            // 세 번째 항목의 id가 중복이면서 해시가 첫 항목과 중복
+            (
+                "third-dup-id-dup-hash",
+                vec![
+                    meta("tok_a", "h1"),
+                    meta("tok_b", "h2"),
+                    meta("tok_b", "h1"),
+                ],
+            ),
+        ];
+        for (tag, tokens) in cases {
+            let dir = TempDir::new(tag);
+            let path = dir.path().join("tokens.json");
+            write_file(
+                &path,
+                &serde_json::to_string(&TokenFile { tokens }).unwrap(),
+            );
+            let mut store = TokenStore::new_for_test(path);
+            assert!(
+                store.load_failed(),
+                "case '{tag}': duplicate key_hash must fail closed regardless of duplicate ids"
+            );
+            assert!(store.list().is_err(), "case '{tag}': list must fail (500)");
+            assert!(
+                store.verify("sk-mlx-anything").is_err(),
+                "case '{tag}': verify must fail closed (401)"
+            );
+        }
+
+        // 대조군: 중복 id만 있고 해시가 전부 다르면 기존대로 rescue되어 정상 동작
+        let dir = TempDir::new("dup-id-only-ok");
+        let path = dir.path().join("tokens.json");
+        write_file(
+            &path,
+            &serde_json::to_string(&TokenFile {
+                tokens: vec![meta("tok_a", "h1"), meta("tok_a", "h2")],
+            })
+            .unwrap(),
+        );
+        let store = TokenStore::new_for_test(path);
+        assert!(!store.load_failed(), "duplicate ids alone must still be rescued");
+        assert_eq!(store.list().unwrap().len(), 2);
     }
 
     /// 동시 저장 부하: 16개 스레드가 동시에 issue+save_to → 전부 성공하고,
