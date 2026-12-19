@@ -1081,7 +1081,9 @@ async fn handle_comfy_run(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let data: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
     let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("t2i");
-    let timeout = data.get("timeout").and_then(|v| v.as_f64()).unwrap_or(300.0);
+    // 메인 모델을 내리기 전에 검증한다 (음수/NaN이면 400, 메인 무손상).
+    let timeout = comfy::validate_timeout(data.get("timeout").and_then(|v| v.as_f64()))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let wf_payload = comfy::build_workflow(
         action,
@@ -1094,33 +1096,41 @@ async fn handle_comfy_run(
     let _lock = state.swap_lock.lock().await;
     info!("🎨 ComfyUI run requested (action={})! Swapping Main model out...", action);
 
-    // 1. LLM 모델 종료 -> ComfyUI 기동
+    // 1. LLM 모델 종료
     state.process_mgr.stop_main().await;
+    {
+        let mut active = state.last_active_model.lock().await;
+        *active = "comfyui".to_string();
+    }
 
-    state
-        .process_mgr
-        .start_comfy(
-            &state.config.comfy_python_bin,
-            &state.config.comfy_main_py,
-            state.config.comfy_port,
-            &state.config.comfy_input_dir,
-            &state.config.comfy_output_dir,
-            &state.config.log_dir,
+    // 2. ComfyUI 기동 + 워크플로우 실행. 별도 태스크로 격리해 패닉이 나도
+    //    아래 복원 경로에 도달하게 한다 (start 실패·워크플로 실패·패닉 모두).
+    let task_state = state.clone();
+    let run_res = tokio::spawn(async move {
+        task_state
+            .process_mgr
+            .start_comfy(
+                &task_state.config.comfy_python_bin,
+                &task_state.config.comfy_main_py,
+                task_state.config.comfy_port,
+                &task_state.config.comfy_input_dir,
+                &task_state.config.comfy_output_dir,
+                &task_state.config.log_dir,
+            )
+            .await?;
+        comfy::execute_workflow(
+            &task_state.http_client,
+            task_state.config.comfy_port,
+            &task_state.config.comfy_output_dir,
+            wf_payload,
+            timeout,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("ComfyUI task failed: {e}")));
 
-    // 2. 워크플로우 실행 및 완료 대기
-    let run_res = comfy::execute_workflow(
-        &state.http_client,
-        state.config.comfy_port,
-        &state.config.comfy_output_dir,
-        wf_payload,
-        timeout,
-    )
-    .await;
-
-    // 3. ComfyUI 종료 -> 메인 모델 복원
+    // 3. 결과와 무관하게 ComfyUI 종료 -> 메인 모델 복원
     info!("🎨 ComfyUI workflow finished. Stopping ComfyUI and restoring Main model...");
     state.process_mgr.stop_comfy().await;
 
@@ -1128,7 +1138,7 @@ async fn handle_comfy_run(
     let target_backend = state.current_main_backend.lock().await.clone();
     let (py_bin, backend, target_mtp) = resolve_main_runtime(&state.config, &target_backend, &target_main);
 
-    let _ = state
+    let restore_res = state
         .process_mgr
         .start_main(
             py_bin,
@@ -1142,8 +1152,18 @@ async fn handle_comfy_run(
         )
         .await;
 
-    let mut active = state.last_active_model.lock().await;
-    *active = "main".to_string();
+    // 복원 결과대로 active 상태를 기록한다 (실패 시 "main"으로 거짓 보고 금지).
+    // "none"이면 다음 프록시 요청의 스왑 로직이 재기동을 시도한다.
+    {
+        let mut active = state.last_active_model.lock().await;
+        *active = match &restore_res {
+            Ok(()) => "main".to_string(),
+            Err(e) => {
+                warn!("🎨 Main model restore after ComfyUI failed: {e}");
+                "none".to_string()
+            }
+        };
+    }
 
     match run_res {
         Ok(result) => Ok(Json(result)),
@@ -1969,6 +1989,31 @@ mod http_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "wrong key must be rejected");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 차단 5: timeout 음수는 메인 모델을 내리기 전에 400으로 거부되고
+    /// active 상태가 그대로여야 한다.
+    #[tokio::test]
+    async fn test_comfy_run_negative_timeout_rejected_before_swap() {
+        let (state, path) = state_with_temp_store();
+        let resp = create_main_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/comfy/run")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(
+                        json!({ "action": "raw", "workflow": {}, "timeout": -1 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(*state.last_active_model.lock().await, "main");
         let _ = std::fs::remove_file(&path);
     }
 
