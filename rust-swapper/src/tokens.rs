@@ -110,11 +110,32 @@ impl TokenStore {
     /// 임의 경로로 스토어를 연다 (테스트에서 실제 ~/.config 파일과 격리용).
     pub fn open(path: PathBuf) -> Self {
         match load_from(&path) {
-            Ok(tokens) => {
-                info!(count = tokens.len(), "API token store loaded");
+            Ok(loaded) => {
+                info!(count = loaded.tokens.len(), "API token store loaded");
+                // 후속 1 (PR #19): rescue된 id를 로드 시점에 즉시 영속화한다.
+                // 메모리에서만 구제하면 다음 issue/revoke 저장 전까지 파일에
+                // 중복 id가 남아, 재시작마다 다른 id로 재구제된다 — id를 외부에
+                // 기록한 자동화가 재시작마다 깨진다.
+                // 저장 실패 시 fail-closed로 잠그지 않는다: 키(해시)는 유효하므로
+                // 경고만 남기고 메모리 구제 상태로 계속 동작한다 (읽기 전용
+                // 파일에서도 구제 키 인증은 통과하고 신규 발급만 거부되는 동작 유지).
+                if loaded.rescued > 0 {
+                    match save_to(&path, &loaded.tokens) {
+                        Ok(()) => info!(
+                            rescued = loaded.rescued,
+                            "duplicate token ids rescued on load and persisted"
+                        ),
+                        Err(e) => warn!(
+                            rescued = loaded.rescued,
+                            error = %e,
+                            "duplicate token ids rescued in memory but persisting failed — \
+                             continuing with rescued state (ids may change on next restart)"
+                        ),
+                    }
+                }
                 Self {
                     path,
-                    tokens,
+                    tokens: loaded.tokens,
                     load_failed: false,
                 }
             }
@@ -241,10 +262,23 @@ impl TokenStore {
 /// - 각 항목의 id/key_hash 비어있지 않음
 /// - id 중복 → 손상 대신 id 재발급으로 구제(blocker A: 옛 포맷의 엔트로피
 ///   결함이 원인이었으며 키(해시)는 유효함). key_hash 중복만 Corrupt 취급.
-fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
+/// - 구제 건수(`rescued`)를 함께 반환한다 — 호출측(open)이 구제 상태를
+///   즉시 파일에 영속화할지 판단하는 데 쓴다 (후속 1).
+struct LoadedTokens {
+    tokens: Vec<TokenMeta>,
+    /// 로드 중 id가 재발급된 항목 수
+    rescued: usize,
+}
+
+fn load_from(path: &Path) -> Result<LoadedTokens, LoadError> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedTokens {
+                tokens: Vec::new(),
+                rescued: 0,
+            })
+        }
         Err(e) => return Err(LoadError::Io(e)),
     };
 
@@ -257,6 +291,7 @@ fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
 
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_hashes = std::collections::HashSet::new();
+    let mut rescued = 0usize;
     for i in 0..file.tokens.len() {
         let t = &file.tokens[i];
         if t.id.trim().is_empty() {
@@ -268,12 +303,24 @@ fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
                 t.id
             )));
         }
+        // 후속 2 (PR #19): key_hash 중복 검사는 id rescue 분기보다 먼저 수행한다.
+        // rescue 분기의 continue가 이 검사를 스킵하면 "중복 id + 중복 해시"나
+        // "rescue된 항목의 해시가 다른 항목과 중복"인 파일이 정상 로드되어,
+        // 한쪽을 revoke해도 같은 키가 살아남는다. 중복 해시는 id 중복 여부와
+        // 무관하게 Corrupt(fail-closed)다.
+        if !seen_hashes.insert(t.key_hash.clone()) {
+            // key_hash 중복은 랜덤 키에서는 발생 불가 → 진짜 손상 취급.
+            return Err(LoadError::Corrupt(format!(
+                "token[{i}] ({}): duplicate key_hash",
+                t.id
+            )));
+        }
         if !seen_ids.insert(t.id.clone()) {
             // blocker A 복구 경로: id 중복은 옛 포맷(키 접두어 파생)의 엔트로피
             // 결함에서 발생한 legitimate 데이터다. 해시가 멀쩡하면 키 자체는
             // 유효하므로, 조용히 전부 잠그는 것(fail-closed)보다 낫다 —
             // 중복 항목에 고유 id를 재발급해 키를 구제한다.
-            // (재발급 id는 다음 issue/revoke 저장 시 파일에 영속된다.)
+            // (후속 1: 재발급 id는 open()이 로드 직후 즉시 파일에 영속화한다.)
             let repaired = loop {
                 let candidate = format!("tok_{}", random_hex(8));
                 if seen_ids.insert(candidate.clone()) {
@@ -287,18 +334,15 @@ fn load_from(path: &Path) -> Result<Vec<TokenMeta>, LoadError> {
                 "duplicate token id repaired on load — unique id re-issued, key preserved"
             );
             file.tokens[i].id = repaired;
+            rescued += 1;
             continue;
-        }
-        if !seen_hashes.insert(t.key_hash.clone()) {
-            // key_hash 중복은 랜덤 키에서는 발생 불가 → 진짜 손상 취급.
-            return Err(LoadError::Corrupt(format!(
-                "token[{i}] ({}): duplicate key_hash",
-                t.id
-            )));
         }
     }
 
-    Ok(file.tokens)
+    Ok(LoadedTokens {
+        tokens: file.tokens,
+        rescued,
+    })
 }
 
 /// [원자적 저장] temp 파일(O_EXCL, 0600) → fsync → rename.
@@ -755,6 +799,181 @@ mod tests {
         // 구제된 id로 revoke가 정확히 1개만 지우는지 (중복 id-era 강제 버그 재현 방지)
         assert!(store.revoke(&list[1].id).unwrap());
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    /// 후속 1 (PR #19): rescue된 id가 로드 시점에 파일에 영속되어,
+    /// 저장 없이 재시작해도 id가 동일하게 유지되고 키가 전부 인증된다.
+    #[test]
+    fn test_rescued_ids_persist_across_restart() {
+        let dir = TempDir::new("rescue-persist");
+        let path = dir.path().join("tokens.json");
+        let keys = ["sk-mlx-key-one", "sk-mlx-key-two", "sk-mlx-key-three"];
+        let tokens: Vec<TokenMeta> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| TokenMeta {
+                id: "tok_sk-mlx-6".to_string(), // 옛 포맷이 만든 중복 id
+                name: format!("k{i}"),
+                key_prefix: format!("{}...", &k[..12]),
+                key_hash: hash_key(k),
+                created_at: 1,
+                last_used_at: None,
+            })
+            .collect();
+        write_file(
+            &path,
+            &serde_json::to_string(&TokenFile { tokens }).unwrap(),
+        );
+
+        // 첫 기동: rescue + 즉시 영속화
+        let mut store = TokenStore::new_for_test(path.clone());
+        assert!(!store.load_failed());
+        let ids_first: Vec<String> = store.list().unwrap().iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids_first.len(), 3);
+        let unique: std::collections::HashSet<_> = ids_first.iter().collect();
+        assert_eq!(unique.len(), 3, "rescued ids must be unique");
+        for k in keys {
+            assert!(store.verify(k).unwrap().is_some(), "rescued key must verify");
+        }
+
+        // 파일 안 id도 이미 중복이 없어야 한다 (다음 issue/revoke를 기다리지 않음)
+        let on_disk: TokenFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let disk_ids: Vec<String> = on_disk.tokens.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(disk_ids, ids_first, "rescued ids must be persisted at load");
+
+        // 저장 없이 재시작 → id 동일 유지, 키 전부 인증
+        let mut store2 = TokenStore::new_for_test(path.clone());
+        assert!(!store2.load_failed());
+        let ids_second: Vec<String> =
+            store2.list().unwrap().iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids_first, ids_second, "ids must be stable across restart");
+        for k in keys {
+            assert!(store2.verify(k).unwrap().is_some());
+        }
+    }
+
+    /// 후속 1 (PR #19): 읽기 전용 파일 + 중복 id → 영속화에 실패해도
+    /// fail-closed로 잠그지 않고 메모리 구제 상태로 동작한다.
+    /// 구제 키 인증 통과, 신규 발급 저장은 거부되고 롤백 후 일관성 유지.
+    #[test]
+    fn test_rescue_readonly_file_keeps_working() {
+        let dir = TempDir::new("rescue-readonly");
+        let path = dir.path().join("tokens.json");
+        let keys = ["sk-mlx-key-one", "sk-mlx-key-two"];
+        let tokens: Vec<TokenMeta> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| TokenMeta {
+                id: "tok_sk-mlx-6".to_string(),
+                name: format!("k{i}"),
+                key_prefix: format!("{}...", &k[..12]),
+                key_hash: hash_key(k),
+                created_at: 1,
+                last_used_at: None,
+            })
+            .collect();
+        let original = serde_json::to_string(&TokenFile { tokens }).unwrap();
+        write_file(&path, &original);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        // 기동 성공 (영속화 실패가 fail-closed로 이어지면 안 됨)
+        let mut store = TokenStore::new_for_test(path.clone());
+        assert!(!store.load_failed(), "rescue persist failure must not lock the store");
+        assert_eq!(store.list().unwrap().len(), 2);
+        for k in keys {
+            assert!(store.verify(k).unwrap().is_some(), "rescued key must verify");
+        }
+        // 파일은 무변경 (중복 id 그대로 — 덮어쓰지 못했으므로)
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // 신규 발급: 메모리 변경 → 저장 실패(읽기 전용) → 핸들러와 동일하게 롤백
+        let prev = store.snapshot();
+        let (_meta, _plain) = store.issue("new").unwrap();
+        let err = save_to(&path, &store.snapshot()).unwrap_err();
+        assert!(err.contains("read-only"), "issue save must be refused, got: {err}");
+        store.restore(prev);
+
+        // 롤백 후 구제 키 일관성 유지 (부활/소실 없음)
+        assert_eq!(store.list().unwrap().len(), 2);
+        for k in keys {
+            assert!(store.verify(k).unwrap().is_some());
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// 후속 2 (PR #19): 중복 id와 겹쳐도 중복 key_hash 검사가 스킵되지 않는다.
+    /// 중복 해시는 id 중복 여부와 무관하게 Corrupt(fail-closed)다.
+    #[test]
+    fn test_duplicate_hash_with_duplicate_id_fails_closed() {
+        fn meta(id: &str, hash: &str) -> TokenMeta {
+            TokenMeta {
+                id: id.to_string(),
+                name: "n".to_string(),
+                key_prefix: "sk-mlx-aaaa...".to_string(),
+                key_hash: hash.to_string(),
+                created_at: 1,
+                last_used_at: None,
+            }
+        }
+        let cases: Vec<(&str, Vec<TokenMeta>)> = vec![
+            // 중복 id + 중복 해시 (rescue 분기가 해시 검사를 스킵하던 케이스)
+            (
+                "dup-id-dup-hash",
+                vec![meta("tok_a", "same"), meta("tok_a", "same")],
+            ),
+            // rescue된 항목의 해시가 세 번째 항목과 중복
+            (
+                "rescued-hash-dup-third",
+                vec![
+                    meta("tok_a", "h1"),
+                    meta("tok_a", "h2"),
+                    meta("tok_b", "h2"),
+                ],
+            ),
+            // 세 번째 항목의 id가 중복이면서 해시가 첫 항목과 중복
+            (
+                "third-dup-id-dup-hash",
+                vec![
+                    meta("tok_a", "h1"),
+                    meta("tok_b", "h2"),
+                    meta("tok_b", "h1"),
+                ],
+            ),
+        ];
+        for (tag, tokens) in cases {
+            let dir = TempDir::new(tag);
+            let path = dir.path().join("tokens.json");
+            write_file(
+                &path,
+                &serde_json::to_string(&TokenFile { tokens }).unwrap(),
+            );
+            let mut store = TokenStore::new_for_test(path);
+            assert!(
+                store.load_failed(),
+                "case '{tag}': duplicate key_hash must fail closed regardless of duplicate ids"
+            );
+            assert!(store.list().is_err(), "case '{tag}': list must fail (500)");
+            assert!(
+                store.verify("sk-mlx-anything").is_err(),
+                "case '{tag}': verify must fail closed (401)"
+            );
+        }
+
+        // 대조군: 중복 id만 있고 해시가 전부 다르면 기존대로 rescue되어 정상 동작
+        let dir = TempDir::new("dup-id-only-ok");
+        let path = dir.path().join("tokens.json");
+        write_file(
+            &path,
+            &serde_json::to_string(&TokenFile {
+                tokens: vec![meta("tok_a", "h1"), meta("tok_a", "h2")],
+            })
+            .unwrap(),
+        );
+        let store = TokenStore::new_for_test(path);
+        assert!(!store.load_failed(), "duplicate ids alone must still be rescued");
+        assert_eq!(store.list().unwrap().len(), 2);
     }
 
     /// 동시 저장 부하: 16개 스레드가 동시에 issue+save_to → 전부 성공하고,
