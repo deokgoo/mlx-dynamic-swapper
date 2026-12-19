@@ -12,7 +12,7 @@
 
 use std::fs::OpenOptions;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use nix::sys::signal::{self, Signal};
@@ -34,6 +34,88 @@ pub struct ProcessManager {
     comfy_proc: Arc<Mutex<Option<ManagedProcess>>>,
 }
 
+/// oMLX `--model-dir` 안에 `model_path`가 보이도록 보장한다 (차단 2).
+/// 신규 설치 시 수동 심링크에 의존하지 않도록 기동 전에 링크를 만들고,
+/// 모델 원본이 없으면 명확한 에러로 실패한다.
+pub fn ensure_omlx_model_link(models_dir: &Path, model_path: &Path) -> Result<PathBuf, String> {
+    if !model_path.exists() {
+        return Err(format!(
+            "main model path does not exist: {} (check [models] main_path in config)",
+            model_path.display()
+        ));
+    }
+    let name = model_path
+        .file_name()
+        .ok_or_else(|| format!("main model path has no file name: {}", model_path.display()))?;
+    std::fs::create_dir_all(models_dir)
+        .map_err(|e| format!("failed to create oMLX model dir {}: {e}", models_dir.display()))?;
+    let target = models_dir.join(name);
+    let canonical_model = model_path
+        .canonicalize()
+        .unwrap_or_else(|_| model_path.to_path_buf());
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // 이미 올바른 곳을 가리키면 그대로, 깨졌거나 다른 곳이면 교체한다.
+            if target.canonicalize().ok().as_ref() == Some(&canonical_model) {
+                return Ok(target);
+            }
+            std::fs::remove_file(&target).map_err(|e| {
+                format!("failed to replace stale model symlink {}: {e}", target.display())
+            })?;
+        }
+        Ok(_) => {
+            // 사용자가 직접 둔 실제 디렉터리/파일은 검증만 하고 존중한다.
+            return Ok(target);
+        }
+        Err(_) => {}
+    }
+
+    std::os::unix::fs::symlink(&canonical_model, &target).map_err(|e| {
+        format!(
+            "failed to link model {} -> {}: {e}",
+            target.display(),
+            canonical_model.display()
+        )
+    })?;
+    info!(
+        target: "process",
+        "🔗 Linked oMLX model {} -> {}",
+        target.display(),
+        canonical_model.display()
+    );
+    Ok(target)
+}
+
+/// 슬롯의 자식이 이미 종료됐으면 슬롯을 비우고 false를 반환한다.
+/// 죽은 자식을 running으로 보고하거나 재기동을 막지 않기 위함이다.
+fn reap_if_dead(slot: &mut Option<ManagedProcess>) -> bool {
+    let dead = match slot.as_mut() {
+        None => return false,
+        Some(proc) => match proc.child.try_wait() {
+            Ok(Some(status)) => {
+                warn!(
+                    target: "process",
+                    "⚠️ Managed process on port {} already exited: {:?}",
+                    proc.port, status
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                warn!(target: "process", "⚠️ try_wait failed on port {}: {e}", proc.port);
+                true
+            }
+        },
+    };
+    if dead {
+        *slot = None;
+        false
+    } else {
+        true
+    }
+}
+
 impl ProcessManager {
     pub fn new() -> Self {
         Self {
@@ -53,6 +135,50 @@ impl ProcessManager {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// oMLX `/v1/models`에 대상 모델 id가 보일 때까지 대기합니다.
+    /// 포트만 열리고 모델이 0개인 상태를 READY로 오판하지 않기 위함입니다.
+    pub async fn wait_for_model(&self, port: u16, model_id: &str, timeout: Duration) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < timeout {
+            let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+            if let Ok(mut stream) = TcpStream::connect(addr).await {
+                let req = format!(
+                    "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(req.as_bytes()).await.is_ok() {
+                    let mut buf = Vec::new();
+                    let read = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        stream.read_to_end(&mut buf),
+                    )
+                    .await;
+                    if read.is_ok() {
+                        let text = String::from_utf8_lossy(&buf);
+                        if let Some(body) = text.split("\r\n\r\n").nth(1) {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                let found = v
+                                    .get("data")
+                                    .and_then(|d| d.as_array())
+                                    .map(|arr| {
+                                        arr.iter().any(|m| {
+                                            m.get("id").and_then(|i| i.as_str()) == Some(model_id)
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if found {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         false
     }
@@ -111,8 +237,8 @@ impl ProcessManager {
         log_dir: &Path,
     ) -> Result<(), String> {
         let mut lock = self.main_proc.lock().await;
-        if lock.is_some() {
-            return Ok(()); // 이미 실행 중
+        if reap_if_dead(&mut lock) {
+            return Ok(()); // 이미 실행 중 (죽은 자식은 슬롯에서 제거됨)
         }
 
         self.wait_for_port_release(port, 5.0).await;
@@ -145,8 +271,9 @@ impl ProcessManager {
             let omlx_models_dir = log_dir.join("omlx-models");
             let omlx_cache_dir = log_dir.join("omlx-cache");
             let _ = std::fs::create_dir_all(&omlx_base_dir);
-            let _ = std::fs::create_dir_all(&omlx_models_dir);
             let _ = std::fs::create_dir_all(&omlx_cache_dir);
+            // 신규 설치에서도 모델이 보이도록 링크를 보장한다 (없으면 명확히 실패).
+            ensure_omlx_model_link(&omlx_models_dir, model_path)?;
             cmd.arg("serve")
                 .arg("--model-dir")
                 .arg(&omlx_models_dir)
@@ -215,11 +342,43 @@ impl ProcessManager {
         drop(lock);
 
         let timeout_secs = if backend == "omlx" { 60.0 } else { 30.0 };
-        if self.wait_for_port(port, timeout_secs).await {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs_f32(timeout_secs);
+        let port_ready = self.wait_for_port(port, timeout_secs).await;
+        // oMLX는 포트 오픈만으로 READY가 아니다: 대상 모델이 목록에 보여야 한다.
+        let ready = if port_ready && backend == "omlx" {
+            let model_id = model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.wait_for_model(port, model_id, remaining).await
+        } else {
+            port_ready
+        };
+        if ready {
             info!(target: "process", "✔ Main model is READY on port {}", port);
             Ok(())
         } else {
-            Err(format!("Main model timed out waiting for port {}", port))
+            // 타임아웃한 자식을 슬롯에 남기면 다음 start가 "이미 실행 중"으로
+            // 오판하므로 정리하고 실패를 반환한다.
+            Self::terminate_if_pid(&self.main_proc, pid).await;
+            Err(format!(
+                "Main model timed out waiting for {} on port {}",
+                if backend == "omlx" { "model to appear in /v1/models" } else { "port" },
+                port
+            ))
+        }
+    }
+
+    /// 기동 타임아웃 시 방금 띄운 자식만 정리한다 (그 사이 교체된 프로세스는 건드리지 않음).
+    async fn terminate_if_pid(slot: &Arc<Mutex<Option<ManagedProcess>>>, pid: i32) {
+        let mut lock = slot.lock().await;
+        let matches = lock
+            .as_ref()
+            .map(|p| p.child.id() == Some(pid as u32))
+            .unwrap_or(false);
+        if matches {
+            Self::terminate_process(&mut *lock).await;
         }
     }
 
@@ -256,7 +415,7 @@ impl ProcessManager {
         log_dir: &Path,
     ) -> Result<(), String> {
         let mut lock = self.comfy_proc.lock().await;
-        if lock.is_some() {
+        if reap_if_dead(&mut lock) {
             return Ok(());
         }
 
@@ -312,6 +471,7 @@ impl ProcessManager {
             info!(target: "process", "✔ ComfyUI backend is READY on port {}", port);
             Ok(())
         } else {
+            Self::terminate_if_pid(&self.comfy_proc, pid).await;
             Err(format!("ComfyUI backend timed out waiting for port {}", port))
         }
     }
@@ -322,16 +482,153 @@ impl ProcessManager {
         Self::terminate_process(&mut *lock).await;
     }
 
-    /// 상태 조회
+    /// 상태 조회 (죽은 자식은 슬롯에서 제거하고 false 보고)
     pub async fn is_main_running(&self) -> bool {
-        self.main_proc.lock().await.is_some()
+        reap_if_dead(&mut *self.main_proc.lock().await)
     }
 
     pub async fn is_comfy_running(&self) -> bool {
-        self.comfy_proc.lock().await.is_some()
+        reap_if_dead(&mut *self.comfy_proc.lock().await)
     }
 
     pub async fn get_main_pid(&self) -> Option<u32> {
-        self.main_proc.lock().await.as_ref().and_then(|p| p.child.id())
+        let mut lock = self.main_proc.lock().await;
+        if reap_if_dead(&mut lock) {
+            lock.as_ref().and_then(|p| p.child.id())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-process-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_ensure_omlx_model_link_creates_symlink() {
+        let root = temp_dir("link");
+        let model = root.join("Qwen4-35B-A3B-oQ4e-mtp");
+        std::fs::create_dir_all(&model).unwrap();
+        let models_dir = root.join("omlx-models");
+
+        let target = ensure_omlx_model_link(&models_dir, &model).unwrap();
+        assert_eq!(target, models_dir.join("Qwen4-35B-A3B-oQ4e-mtp"));
+        assert_eq!(
+            target.canonicalize().unwrap(),
+            model.canonicalize().unwrap()
+        );
+        // 멱등: 다시 호출해도 그대로
+        assert_eq!(ensure_omlx_model_link(&models_dir, &model).unwrap(), target);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ensure_omlx_model_link_missing_model_errors() {
+        let root = temp_dir("missing");
+        let err = ensure_omlx_model_link(&root.join("omlx-models"), &root.join("no-such-model"))
+            .unwrap_err();
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ensure_omlx_model_link_replaces_broken_symlink() {
+        let root = temp_dir("broken");
+        let model = root.join("ModelA");
+        std::fs::create_dir_all(&model).unwrap();
+        let models_dir = root.join("omlx-models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), models_dir.join("ModelA")).unwrap();
+
+        let target = ensure_omlx_model_link(&models_dir, &model).unwrap();
+        assert_eq!(target.canonicalize().unwrap(), model.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_dead_child_reaped_and_not_reported_running() {
+        let pm = ProcessManager::new();
+        let child = Command::new("true").spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        *pm.main_proc.lock().await = Some(ManagedProcess {
+            child,
+            pgid: pid,
+            port: 0,
+        });
+        // 자식 종료 대기
+        for _ in 0..50 {
+            if !pm.is_main_running().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!pm.is_main_running().await, "dead child must not report running");
+        assert!(pm.main_proc.lock().await.is_none(), "slot must be cleared");
+        assert_eq!(pm.get_main_pid().await, None);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_model_requires_model_in_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // /v1/models에 빈 목록만 주는 가짜 서버 → READY 아님
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"object":"list","data":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let pm = ProcessManager::new();
+        assert!(
+            !pm.wait_for_model(port, "Qwen4-35B-A3B-oQ4e-mtp", Duration::from_millis(600))
+                .await,
+            "empty model list must not be READY"
+        );
+        server.abort();
+
+        // 대상 모델이 있는 목록 → READY
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"object":"list","data":[{"id":"Qwen4-35B-A3B-oQ4e-mtp"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            pm.wait_for_model(port, "Qwen4-35B-A3B-oQ4e-mtp", Duration::from_secs(2))
+                .await
+        );
+        server.abort();
     }
 }
