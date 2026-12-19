@@ -25,6 +25,29 @@ pub struct TokenMeta {
     pub last_used_at: Option<u64>,
 }
 
+/// API 응답용 토큰 메타데이터 — `key_hash`를 절대 노출하지 않는다.
+/// (내부 `TokenMeta`는 파일 저장용이므로 해시를 유지하고, API 직렬화는 이 DTO로만 수행)
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenMetaPublic {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub created_at: u64,
+    pub last_used_at: Option<u64>,
+}
+
+impl From<&TokenMeta> for TokenMetaPublic {
+    fn from(t: &TokenMeta) -> Self {
+        Self {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            key_prefix: t.key_prefix.clone(),
+            created_at: t.created_at,
+            last_used_at: t.last_used_at,
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TokenFile {
     tokens: Vec<TokenMeta>,
@@ -99,8 +122,8 @@ impl TokenStore {
         !self.tokens.is_empty()
     }
 
-    /// 새 키 발급. (메타데이터, 평문 키) 반환 — 평문은 이 호출 외에는 복구 불가.
-    pub fn issue(&mut self, name: &str) -> (TokenMeta, String) {
+    /// 새 키 발급. (공개 메타데이터, 평문 키) 반환 — 평문은 이 호출 외에는 복구 불가.
+    pub fn issue(&mut self, name: &str) -> (TokenMetaPublic, String) {
         let plain = format!("sk-mlx-{}", random_hex(24));
         let meta = TokenMeta {
             id: random_hex(8),
@@ -113,7 +136,7 @@ impl TokenStore {
         self.tokens.push(meta.clone());
         self.save();
         info!("🔑 Issued API token '{}' (id={})", name, meta.id);
-        (meta, plain)
+        (TokenMetaPublic::from(&meta), plain)
     }
 
     /// 평문 키 검증. 성공 시 토큰의 마지막 사용 시각을 갱신하고 id 반환.
@@ -140,8 +163,15 @@ impl TokenStore {
         }
     }
 
-    pub fn list(&self) -> &[TokenMeta] {
-        &self.tokens
+    /// 공개 메타데이터 목록 (key_hash 미포함)
+    pub fn list(&self) -> Vec<TokenMetaPublic> {
+        self.tokens.iter().map(TokenMetaPublic::from).collect()
+    }
+
+    /// 테스트용 임의 경로 스토어 (실제 ~/.config 파일과 격리)
+    #[cfg(test)]
+    pub fn new_for_test(path: PathBuf) -> Self {
+        Self { path, tokens: vec![] }
     }
 
     fn save(&self) {
@@ -228,5 +258,20 @@ mod tests {
         assert!(!content.contains(&plain));
 
         let _ = std::fs::remove_file(&loaded.path);
+    }
+
+    #[test]
+    fn public_meta_never_exposes_key_hash() {
+        let mut store = temp_store("public-meta");
+        let (meta, plain) = store.issue("hash-check");
+        // 공개 DTO 직렬화 결과에 key_hash 필드가 없어야 함
+        let json = serde_json::to_value(&meta).unwrap();
+        assert!(json.get("key_hash").is_none(), "key_hash must not leak");
+        assert_eq!(json["id"], meta.id);
+        assert_eq!(json["key_prefix"], meta.key_prefix);
+        // 평문 키는 어디에도 포함되지 않아야 함
+        let s = json.to_string();
+        assert!(!s.contains(&plain));
+        let _ = std::fs::remove_file(&store.path);
     }
 }

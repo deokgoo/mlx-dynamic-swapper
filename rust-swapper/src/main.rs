@@ -125,8 +125,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("✔ Main Proxy listening on http://127.0.0.1:{}", config.proxy_port_main);
     info!("✔ Compact Proxy listening on http://127.0.0.1:{}", config.proxy_port_compact);
 
+    // blocker 2: API 키가 0개인데 0.0.0.0에 바인딩된 상태 → 강력한 시작 경고.
+    // (바인딩 기본값 변경은 PR 범위 밖 — 결정 필요 항목으로 PR 본문에 명시)
+    if !state.token_store.lock().await.has_tokens() {
+        warn!("********************************************************");
+        warn!("* ⚠️  WARNING: No API tokens issued — proxy auth is DISABLED.");
+        warn!("* ⚠️  Servers are bound to 0.0.0.0 (reachable from the network).");
+        warn!("* ⚠️  Issue a key from the tray app, or via localhost:");
+        warn!("*      POST /v1/system/tokens");
+        warn!("********************************************************");
+    }
+
     // 7. 메인 및 컴팩트 서버 동시 실행 + Graceful Shutdown
-    //    (메인 라우터는 ConnectInfo 필요 — 토큰 관리 엔드포인트의 localhost 검사용)
+    //    (메인 라우터는 ConnectInfo 필요 — 컨트롤 플레인 가드 미들웨어의 루프백 검사용)
     tokio::select! {
         _ = axum::serve(
             main_listener,
@@ -146,14 +157,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn create_main_router(state: AppState) -> Router {
     let dist_path = state.config.web_dist_dir.clone();
-    Router::new()
-        .route("/", get(redirect_to_dashboard))
-        .route("/health", get(health_check))
-        .route("/status", get(status_check))
-        .route("/props", get(props_check))
-        .route("/v1/props", get(props_check))
-        .route("/v1/models", get(models_main))
-        .route("/models", get(models_main))
+
+    // --- 컨트롤 플레인 (blocker 2+3) ---
+    // 루프백 소스 IP + Host/Origin 검증 전용 미들웨어 적용, CORS 레이어 없음.
+    // 정책: /v1/system/*, /v1/comfy/run, /v1/swap/* 는 localhost 전용.
+    let control = Router::new()
         .route("/v1/system/stats", get(system_stats_handler))
         .route("/v1/system/models", get(system_models_handler))
         .route("/v1/system/switch-model", post(handle_system_switch_model))
@@ -167,9 +175,25 @@ pub fn create_main_router(state: AppState) -> Router {
         .route("/v1/comfy/run", post(handle_comfy_run))
         .route("/v1/swap/lock", post(handle_swap_lock))
         .route("/v1/swap/unlock", post(handle_swap_unlock))
+        .layer(axum::middleware::from_fn(control_plane_guard));
+
+    // --- 공개 플레인 ---
+    // 정보성 엔드포인트(/v1/models, /status, /health 등)와 대시보드.
+    // 프록시는 의도적으로 네트워크 접근 가능 → permissive CORS 유지.
+    let public = Router::new()
+        .route("/", get(redirect_to_dashboard))
+        .route("/health", get(health_check))
+        .route("/status", get(status_check))
+        .route("/props", get(props_check))
+        .route("/v1/props", get(props_check))
+        .route("/v1/models", get(models_main))
+        .route("/models", get(models_main))
         .nest_service("/dashboard", ServeDir::new(dist_path))
+        .layer(CorsLayer::permissive());
+
+    public
+        .merge(control)
         .fallback(handle_main_proxy)
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -367,32 +391,74 @@ async fn record_token_usage(state: &AppState, tokens_in: u64, tokens_out: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// API 토큰 관리 엔드포인트 (localhost 전용)
+// API 토큰 관리 엔드포인트 (컨트롤 플레인 미들웨어가 localhost 전용 보장)
 // ---------------------------------------------------------------------------
 
-/// 로컬 요청만 허용 (127.x / ::1)
-fn is_local(addr: &SocketAddr) -> bool {
-    addr.ip().is_loopback()
-}
-
-fn forbidden_local_only() -> axum::response::Response {
+/// 컨트롤 플레인 거부 응답 (403)
+fn control_plane_denied(message: &str) -> Response {
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ "status": "error", "message": "token management is localhost-only" })),
+        Json(json!({ "status": "error", "message": message })),
     )
         .into_response()
 }
 
-/// [List Tokens] 발급된 토큰 메타데이터 목록 (평문 키는 포함되지 않음)
-async fn list_tokens(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    State(state): State<AppState>,
-) -> axum::response::Response {
-    if !is_local(&addr) {
-        return forbidden_local_only();
+/// Host 헤더의 호스트부가 루프백(localhost/127.0.0.1/[::1])인지 확인.
+/// DNS rebinding 방어용 — 선택적 포트 포함.
+fn is_loopback_host(host: &str) -> bool {
+    let h = match host.rsplit_once(':') {
+        Some((rest, port)) if port.parse::<u16>().is_ok() => rest,
+        _ => host,
+    };
+    let h = h.trim_matches(|c| c == '[' || c == ']');
+    matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// 컨트롤 플레인 가드 미들웨어 (blocker 2+3):
+/// 1. 소스 IP가 루프백이어야 함 (ConnectInfo 부재 = 거부, fail-closed)
+/// 2. Host 헤더가 localhost/127.0.0.1/[::1] 이어야 함 (DNS rebinding 방어)
+/// 3. Origin 헤더가 있으면 루프백만 허용 (크로스 오리진 거부; 부재는 네이티브 클라이언트)
+async fn control_plane_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        Some(ci) if ci.0.ip().is_loopback() => {}
+        _ => return control_plane_denied("control plane is localhost-only"),
     }
+
+    let host_ok = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(is_loopback_host)
+        .unwrap_or(false);
+    if !host_ok {
+        return control_plane_denied("invalid Host header");
+    }
+
+    let origin_ok = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|o| {
+            o.parse::<axum::http::Uri>()
+                .ok()
+                .and_then(|u| u.host().map(is_loopback_host))
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if !origin_ok {
+        return control_plane_denied("cross-origin requests are not allowed");
+    }
+
+    next.run(req).await
+}
+
+/// [List Tokens] 발급된 토큰 메타데이터 목록 (평문 키·해시는 포함되지 않음)
+async fn list_tokens(State(state): State<AppState>) -> impl IntoResponse {
     let store = state.token_store.lock().await;
-    Json(json!({ "tokens": store.list() })).into_response()
+    Json(json!({ "tokens": store.list() }))
 }
 
 #[derive(Deserialize)]
@@ -402,13 +468,9 @@ struct IssueTokenRequest {
 
 /// [Issue Token] 새 API 키 발급 — 평문 키는 이 응답에서 1회만 표시
 async fn issue_token(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     Json(req): Json<IssueTokenRequest>,
 ) -> axum::response::Response {
-    if !is_local(&addr) {
-        return forbidden_local_only();
-    }
     let name = req
         .name
         .filter(|n| !n.trim().is_empty())
@@ -420,13 +482,9 @@ async fn issue_token(
 
 /// [Revoke Token] id로 토큰 폐기
 async fn revoke_token(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if !is_local(&addr) {
-        return forbidden_local_only();
-    }
     let mut store = state.token_store.lock().await;
     if store.revoke(&id) {
         Json(json!({ "status": "success", "revoked": id })).into_response()
@@ -516,7 +574,8 @@ async fn status_check(State(state): State<AppState>) -> impl IntoResponse {
         active_models.push(json!({
             "name": name,
             "port": state.config.port_main_internal,
-            "model_path": current_main.to_string_lossy(),
+            // blocker 3: 공개 엔드포인트 — 전체 경로는 컨트롤 플레인(/v1/system/models)에서만
+            "model_path": current_main.file_name().map(|n| n.to_string_lossy().to_string()),
             "pid": pid
         }));
     } else if active == "compact" && compact_running {
@@ -549,7 +608,14 @@ async fn props_check() -> impl IntoResponse {
 async fn models_main(State(state): State<AppState>) -> impl IntoResponse {
     let ctx_len = 65536;
     let mut data = Vec::new();
-    let qwen_id = state.config.model_qwen_path.to_string_lossy().to_string();
+    // blocker 3: 공개 엔드포인트에는 전체 파일 경로를 노출하지 않는다 (basename만).
+    // 프록시 모델 매칭은 부분 문자열 기반이라 basename으로도 정상 라우팅된다.
+    let qwen_id = state
+        .config
+        .model_qwen_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "qwen".to_string());
     data.push(json!({
         "id": qwen_id,
         "object": "model",
@@ -699,7 +765,13 @@ async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse 
 
 async fn models_compact(State(state): State<AppState>) -> impl IntoResponse {
     let ctx_len = 65536;
-    let model_id = state.config.model_compact_path.to_string_lossy().to_string();
+    // blocker 3: 공개 엔드포인트 — basename만 노출
+    let model_id = state
+        .config
+        .model_compact_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "compact".to_string());
     Json(json!({
         "object": "list",
         "data": [
@@ -1087,5 +1159,168 @@ mod http_tests {
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "online");
         assert_eq!(json["proxy"], "mlx-swapper-rust");
+    }
+
+    // -------------------------------------------------------------------------
+    // 컨트롤 플레인 가드 테스트 (blocker 2+3)
+    // -------------------------------------------------------------------------
+
+    use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+
+    /// 임시 토큰 스토어를 사용한 상태 (실제 ~/.config 파일과 격리). (state, 임시 파일 경로)
+    fn state_with_temp_store() -> (AppState, std::path::PathBuf) {
+        let mut state = setup_test_app();
+        let path = std::env::temp_dir().join(format!(
+            "mlx-tokens-http-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        state.token_store = Arc::new(Mutex::new(tokens::TokenStore::new_for_test(path.clone())));
+        (state, path)
+    }
+
+    fn control_request(
+        uri: &str,
+        peer: &str,
+        host: &str,
+        origin: Option<&str>,
+    ) -> Request<Body> {
+        let mut b = Request::builder()
+            .uri(uri)
+            .header(HOST, host)
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        if let Some(o) = origin {
+            b = b.header(ORIGIN, o);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_control_plane_rejects_non_loopback_ip() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "203.0.113.7:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_control_plane_allows_loopback() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_control_plane_rejects_missing_connect_info() {
+        // ConnectInfo 부재 = fail-closed 거부
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let req = Request::builder()
+            .uri("/v1/system/tokens")
+            .header(HOST, "localhost:1234")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_control_plane_rejects_foreign_host() {
+        // DNS rebinding 방어: Host가 루프백이 아니면 거부
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "evil.example.com",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_control_plane_rejects_cross_origin() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                Some("https://evil.example.com"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_public_routes_ignore_host_header() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        // 공개 엔드포인트는 의도적으로 네트워크 접근 가능 — Host 검증 없음
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(HOST, "evil.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_issue_token_response_has_no_key_hash() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/system/tokens")
+            .header(HOST, "localhost:1234")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+            .body(Body::from(json!({ "name": "http-test" }).to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "success");
+        assert!(v["token"].as_str().unwrap().starts_with("sk-mlx-"));
+        assert!(v["meta"].get("key_hash").is_none(), "key_hash must not leak");
+        let _ = std::fs::remove_file(&path);
     }
 }
