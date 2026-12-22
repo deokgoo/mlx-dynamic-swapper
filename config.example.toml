@@ -41,6 +41,15 @@ input_dir = "~/ComfyUI/input"
 output_dir = "~/ComfyUI/output"
 workflows_dir = "~/ComfyUI/workflows"
 
+[trellis]
+# TRELLIS.2 3D Web UI (Apple Silicon Metal)
+# One-click swap from mlx-swapper: stops main LLM, starts TRELLIS Web UI,
+# preloads the 512 pipeline in background, and opens the browser.
+bin = "~/Documents/develop/trellis-silicon/.venv/bin/trellis-silicon-web"
+work_dir = "~/Documents/develop/trellis-silicon"
+port = 7860
+preload = "512"
+
 [paths]
 # Python binary with mlx_lm / mlx_vlm installed
 python_bin = "~/.mlx-server/bin/python"
@@ -65,3 +74,16 @@ enable = true
 mode = "multi"
 # 페널티 강도 (음수 float, 기본 -5.0)
 delta = "-5.0"
+
+[idle]
+# 유휴 자동 언로드: 오랫동안 LLM 요청이 없으면 메인 모델을 종료해
+# Metal VRAM을 반환한다. 다음 프록시 요청(포트 1234)이 들어오면
+# 데몬이 자동으로 메인 모델을 다시 띄운다.
+# 데스크톱 앱 트레이 팝업에서도 즉시 토글 가능 (데몬 재시작 시 이 파일 값으로 복귀).
+# Environment: IDLE_UNLOAD_ENABLE / IDLE_TIMEOUT_SECS / IDLE_CHECK_INTERVAL_SECS
+# 기본: 비활성 (false)
+enable = false
+# 유휴 기준 시간 (초). 기본 1800 = 30분. 범위 60~86400
+timeout_secs = 1800
+# 모니터 확인 주기 (초). 기본 30
+check_interval_secs = 30

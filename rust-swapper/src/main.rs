@@ -47,6 +47,13 @@ pub struct AppState {
     /// blocker B: issue/revoke 전 과정(메모리 변경→저장→롤백) 직렬화 전용 락.
     /// token_store 락과 분리 — verify()는 이 락을 잡지 않아 프록시 경로에 영향 없음.
     pub token_write_lock: Arc<Mutex<()>>,
+    /// [idle] 최근 프록시 요청 시각 — 유휴 자동 언로드 기준점
+    pub last_activity: Arc<Mutex<std::time::Instant>>,
+    /// [idle] 유휴 자동 언로드 런타임 상태. config.toml [idle]이 초기값이고,
+    /// GET/POST /v1/system/idle(데스크톱 앱 토글)로 즉시 변경 가능하다.
+    pub idle_enabled: Arc<std::sync::atomic::AtomicBool>,
+    pub idle_timeout_secs: Arc<std::sync::atomic::AtomicU64>,
+    pub idle_check_interval_secs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -87,6 +94,75 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
     ha.iter().zip(hb.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// [idle] 유휴 자동 언로드 모니터.
+/// timeout_secs 동안 프록시 요청이 없으면 메인 모델을 종료해 Metal VRAM을
+/// 반환한다. 다음 프록시 요청은 기존 스왑 로직(active != "main")이 자동으로
+/// 메인 모델을 다시 띄운다 — 데몬(프록시 포트 1234)은 계속 살아있다.
+/// 언로드 조건: 생성 슬롯이 비어 있고(요청 처리 중 아님), comfy/trellis가
+/// 스왑을 점유하지 않으며, 메인 모델이 실제로 실행 중일 때만.
+fn spawn_idle_monitor(state: AppState) {
+    use std::sync::atomic::Ordering::Relaxed;
+    tokio::spawn(async move {
+        info!(
+            "💤 [idle] monitor started: timeout={}s, check_interval={}s",
+            state.idle_timeout_secs.load(Relaxed),
+            state.idle_check_interval_secs.load(Relaxed)
+        );
+        loop {
+            let interval = state
+                .idle_check_interval_secs
+                .load(Relaxed)
+                .max(5);
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+
+            if !state.idle_enabled.load(Relaxed) {
+                continue;
+            }
+            let timeout = state.idle_timeout_secs.load(Relaxed);
+            let idle_secs = state.last_activity.lock().await.elapsed().as_secs();
+            if idle_secs < timeout {
+                continue;
+            }
+            // 생성 중이면 언로드 금지 (슬롯이 전부 사용 중 = 요청 처리 중)
+            if state.generation_sem.available_permits() < MAX_CONCURRENT_GENERATIONS {
+                continue;
+            }
+            // comfy/trellis가 스왑을 점유 중이면 간섭 금지
+            if state.process_mgr.is_comfy_running().await || state.process_mgr.is_trellis_running().await {
+                continue;
+            }
+            // 메인 모델이 없으면 할 일이 없음 (죽은 자식은 is_main_running이 제거)
+            if !state.process_mgr.is_main_running().await {
+                continue;
+            }
+
+            let _lock = state.swap_lock.lock().await;
+            // 락 대기 중 상태가 바뀌었을 수 있으므로 재확인
+            if !state.idle_enabled.load(Relaxed) {
+                continue;
+            }
+            if state.last_activity.lock().await.elapsed().as_secs() < timeout {
+                continue;
+            }
+            if state.generation_sem.available_permits() < MAX_CONCURRENT_GENERATIONS {
+                continue;
+            }
+            if !state.process_mgr.is_main_running().await {
+                continue;
+            }
+
+            info!(
+                "💤 [idle] {}s no requests — unloading main model (Metal VRAM returned). \
+                 Next request on port {} will auto-start it.",
+                idle_secs, state.config.proxy_port_main
+            );
+            state.process_mgr.stop_main().await;
+            let mut active = state.last_active_model.lock().await;
+            *active = "none".to_string();
+        }
+    });
 }
 
 /// 제공된 키가 config 키 목록 중 하나와 일치하는지 검사한다.
@@ -325,6 +401,14 @@ fn print_help() {
     python_bin / main_py / port / input_dir / output_dir / workflows_dir
     (ComfyUI 경로 설정, 기본값은 ~/.mlx-server/config.example.toml 참조)
 
+  [idle]    유휴 자동 언로드 — 오랫동안 LLM 요청이 없으면 메인 모델을 내리고
+            Metal VRAM을 반환한다. 다음 프록시 요청이 들어오면 자동으로 재기동된다.
+            (데스크톱 앱 트레이 팝업에서도 토글 가능: POST /v1/system/idle)
+    enable  true/false (기본 false)  env: IDLE_UNLOAD_ENABLE
+    timeout_secs        유휴 기준 시간 (기본 1800 = 30분, 범위 60~86400)
+                                       env: IDLE_TIMEOUT_SECS
+    check_interval_secs 모니터 확인 주기 (기본 30)
+
 예시 (~/.mlx-server/config.toml):
   [cjk_penalty]
   enable = true
@@ -403,6 +487,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token_stats: Arc::new(Mutex::new(TokenStats::default())),
         token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
         token_write_lock: Arc::new(Mutex::new(())),
+        last_activity: Arc::new(Mutex::new(std::time::Instant::now())),
+        idle_enabled: Arc::new(std::sync::atomic::AtomicBool::new(config.idle_enable)),
+        idle_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(config.idle_timeout_secs)),
+        idle_check_interval_secs: Arc::new(std::sync::atomic::AtomicU64::new(
+            config.idle_check_interval_secs,
+        )),
     };
 
     // 3. 서버 시작 시 Main 모델 자동 기동
@@ -435,6 +525,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let main_router = create_main_router(state.clone());
+
+    // [idle] 유휴 자동 언로드 모니터 (설정 여부와 무관하게 태스크는 상시 대기,
+    // enable 플래그를 매 주기마다 확인하므로 앱 토글로 즉시 켜고 껐다 가능)
+    spawn_idle_monitor(state.clone());
 
     // 6. 메인 프록시 리스너 바인딩
     let main_addr = format!("0.0.0.0:{}", config.proxy_port_main);
@@ -475,12 +569,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("🛑 SIGINT received! Cleaning up all child processes...");
             process_mgr.stop_main().await;
             process_mgr.stop_comfy().await;
+            process_mgr.stop_trellis().await;
             info!("✔ Clean exit. Metal VRAM 100% returned.");
         }
         _ = sigterm.recv() => {
             info!("🛑 SIGTERM received! Cleaning up all child processes...");
             process_mgr.stop_main().await;
             process_mgr.stop_comfy().await;
+            process_mgr.stop_trellis().await;
             info!("✔ Clean exit. Metal VRAM 100% returned.");
         }
     }
@@ -501,12 +597,15 @@ pub fn create_main_router(state: AppState) -> Router {
         .route("/v1/system/switch-engine", post(handle_system_switch_engine))
         .route("/v1/system/plugins", get(get_plugin_states))
         .route("/v1/system/toggle-plugin", post(handle_toggle_plugin))
+        .route("/v1/system/idle", get(get_idle_state).post(set_idle_state))
         .route(
             "/v1/system/tokens",
             get(list_tokens).post(issue_token),
         )
         .route("/v1/system/tokens/:id", delete(revoke_token))
         .route("/v1/comfy/run", post(handle_comfy_run))
+        .route("/v1/trellis/start", post(handle_trellis_start))
+        .route("/v1/trellis/stop", post(handle_trellis_stop))
         .route("/v1/swap/lock", post(handle_swap_lock))
         .route("/v1/swap/unlock", post(handle_swap_unlock))
         .layer(axum::middleware::from_fn(control_plane_guard));
@@ -605,6 +704,8 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
 
     let main_running = state.process_mgr.is_main_running().await;
     let comfy_running = state.process_mgr.is_comfy_running().await;
+    let trellis_running = state.process_mgr.is_trellis_running().await;
+    let trellis_url = format!("http://127.0.0.1:{}", state.config.trellis_port);
     let active = state.last_active_model.lock().await.clone();
     let token_stats = state.token_stats.lock().await.clone();
     let plugin_states = state.pipeline.plugin_states();
@@ -626,7 +727,14 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
         "active_model": active,
         "main_running": main_running,
         "comfy_running": comfy_running,
+        "trellis_running": trellis_running,
+        "trellis_url": trellis_url,
         "is_locked": false,
+        "idle": {
+            "enable": state.idle_enabled.load(std::sync::atomic::Ordering::Relaxed),
+            "timeout_secs": state.idle_timeout_secs.load(std::sync::atomic::Ordering::Relaxed),
+            "idle_secs": state.last_activity.lock().await.elapsed().as_secs()
+        },
         "tokens": {
             "in": token_stats.tokens_in,
             "out": token_stats.tokens_out,
@@ -695,6 +803,62 @@ async fn handle_toggle_plugin(
     info!("🔌 Plugin '{}' toggled to {}", req.plugin, req.enabled);
     let states = state.pipeline.plugin_states();
     (StatusCode::OK, Json(json!({ "status": "success", "plugins": states })))
+}
+
+/// [Idle State] 유휴 자동 언로드 현재 상태 조회
+async fn get_idle_state(State(state): State<AppState>) -> impl IntoResponse {
+    use std::sync::atomic::Ordering::Relaxed;
+    let main_running = state.process_mgr.is_main_running().await;
+    Json(json!({
+        "enable": state.idle_enabled.load(Relaxed),
+        "timeout_secs": state.idle_timeout_secs.load(Relaxed),
+        "check_interval_secs": state.idle_check_interval_secs.load(Relaxed),
+        "idle_secs": state.last_activity.lock().await.elapsed().as_secs(),
+        "main_running": main_running,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetIdleRequest {
+    enable: Option<bool>,
+    timeout_secs: Option<u64>,
+}
+
+/// [Idle State] 유휴 자동 언로드 설정 변경 (데스크톱 앱 토글)
+///
+/// 런타임 상태만 변경한다 — config.toml에는 기록하지 않으므로 데몬 재시작 시
+/// TOML/env 값으로 되돌아간다. 영구 설정은 [idle] 섹션 참조.
+async fn set_idle_state(
+    State(state): State<AppState>,
+    Json(req): Json<SetIdleRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if let Some(timeout) = req.timeout_secs {
+        // 너무 짧은 값은 기동 중인 모델을 중간에 내릴 수 있다 (oMLX 기동 최대 60s)
+        if timeout < 60 || timeout > 86_400 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "timeout_secs must be between 60 and 86400".to_string(),
+            ));
+        }
+        state.idle_timeout_secs.store(timeout, Relaxed);
+    }
+    if let Some(enable) = req.enable {
+        state.idle_enabled.store(enable, Relaxed);
+        // 언로드를 켤 때 기준점을 지금으로 리셋하지 않는다 — 이미 유휴 시간이
+        // 지났다면 다음 체크 주기마다 모니터가 판단한다.
+        info!("💤 [idle] auto-unload toggled to {} via control plane", enable);
+    }
+
+    Ok(Json(json!({
+        "status": "success",
+        "enable": state.idle_enabled.load(Relaxed),
+        "timeout_secs": state.idle_timeout_secs.load(Relaxed),
+        "check_interval_secs": state.idle_check_interval_secs.load(Relaxed),
+        "idle_secs": state.last_activity.lock().await.elapsed().as_secs(),
+        "main_running": state.process_mgr.is_main_running().await,
+    })))
 }
 
 /// 토큰 통계 누적 (프록시에서 SSE 응답 파싱 시 호출)
@@ -929,6 +1093,7 @@ async fn switch_main_engine_internal(
         backend
     );
     state.process_mgr.stop_comfy().await;
+    state.process_mgr.stop_trellis().await;
     state.process_mgr.stop_main().await;
 
     state
@@ -1019,6 +1184,8 @@ async fn health_check() -> impl IntoResponse {
 async fn status_check(State(state): State<AppState>) -> impl IntoResponse {
     let main_running = state.process_mgr.is_main_running().await;
     let comfy_running = state.process_mgr.is_comfy_running().await;
+    let trellis_running = state.process_mgr.is_trellis_running().await;
+    let trellis_url = format!("http://127.0.0.1:{}", state.config.trellis_port);
     let active = state.last_active_model.lock().await.clone();
     let current_main = state.current_main_model.lock().await.clone();
     let current_backend = state.current_main_backend.lock().await.clone();
@@ -1035,6 +1202,13 @@ async fn status_check(State(state): State<AppState>) -> impl IntoResponse {
             "model_path": current_main.file_name().map(|n| n.to_string_lossy().to_string()),
             "pid": pid
         }));
+    } else if active == "trellis" && trellis_running {
+        active_models.push(json!({
+            "name": "TRELLIS.2-4B 3D Web UI",
+            "backend": "metal",
+            "port": state.config.trellis_port,
+            "url": trellis_url
+        }));
     }
 
     Json(json!({
@@ -1044,6 +1218,8 @@ async fn status_check(State(state): State<AppState>) -> impl IntoResponse {
         "active_models": active_models,
         "main_running": main_running,
         "comfy_running": comfy_running,
+        "trellis_running": trellis_running,
+        "trellis_url": trellis_url,
         "proxy": "mlx-swapper-rust"
     }))
 }
@@ -1100,6 +1276,7 @@ async fn handle_comfy_run(
     info!("🎨 ComfyUI run requested (action={})! Swapping Main model out...", action);
 
     // 1. LLM 모델 종료
+    state.process_mgr.stop_trellis().await;
     state.process_mgr.stop_main().await;
     {
         let mut active = state.last_active_model.lock().await;
@@ -1171,6 +1348,135 @@ async fn handle_comfy_run(
     match run_res {
         Ok(result) => Ok(Json(result)),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+/// TRELLIS.2 3D Web UI 스왑 기동 (`POST /v1/trellis/start`)
+/// 메인 LLM 종료(VRAM 100% 반환) -> TRELLIS.2 Web UI 기동 + 모델 백그라운드 프리로드
+async fn handle_trellis_start(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let data: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let preload = data
+        .get("preload")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&state.config.trellis_preload)
+        .to_string();
+    let url = format!("http://127.0.0.1:{}", state.config.trellis_port);
+
+    let _lock = state.swap_lock.lock().await;
+    if state.process_mgr.is_trellis_running().await {
+        return Ok(Json(json!({
+            "status": "already_running",
+            "url": url,
+            "preload": preload
+        })));
+    }
+
+    info!("🧊 TRELLIS.2 start requested! Swapping Main LLM out...");
+    state.process_mgr.stop_main().await;
+    state.process_mgr.stop_comfy().await;
+
+    match state
+        .process_mgr
+        .start_trellis(
+            &state.config.trellis_bin,
+            &state.config.trellis_work_dir,
+            state.config.trellis_port,
+            &preload,
+            state.config.proxy_port_main,
+            &state.config.log_dir,
+        )
+        .await
+    {
+        Ok(()) => {
+            {
+                let mut active = state.last_active_model.lock().await;
+                *active = "trellis".to_string();
+            }
+            record_swap(&state).await;
+            Ok(Json(json!({
+                "status": "running",
+                "url": url,
+                "preload": preload
+            })))
+        }
+        Err(e) => {
+            warn!("🧊 TRELLIS.2 start failed ({e}); restoring Main LLM...");
+            let target_main = state.current_main_model.lock().await.clone();
+            let target_backend = state.current_main_backend.lock().await.clone();
+            let (py_bin, backend, target_mtp) =
+                resolve_main_runtime(&state.config, &target_backend, &target_main);
+            let restore_res = state
+                .process_mgr
+                .start_main(
+                    py_bin,
+                    backend,
+                    &target_main,
+                    target_mtp,
+                    state.config.port_main_internal,
+                    &state.config.prefill_step_size,
+                    &state.config.thinking_budget,
+                    &state.config.log_dir,
+                )
+                .await;
+            let mut active = state.last_active_model.lock().await;
+            *active = if restore_res.is_ok() {
+                "main".to_string()
+            } else {
+                "none".to_string()
+            };
+            Err((StatusCode::INTERNAL_SERVER_ERROR, e))
+        }
+    }
+}
+
+/// TRELLIS.2 종료 및 메인 LLM 자동 복원 (`POST /v1/trellis/stop`)
+async fn handle_trellis_stop(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _lock = state.swap_lock.lock().await;
+    info!("🤖 Returning from TRELLIS.2 to Main LLM...");
+    state.process_mgr.stop_trellis().await;
+
+    let target_main = state.current_main_model.lock().await.clone();
+    let target_backend = state.current_main_backend.lock().await.clone();
+    let (py_bin, backend, target_mtp) =
+        resolve_main_runtime(&state.config, &target_backend, &target_main);
+
+    match state
+        .process_mgr
+        .start_main(
+            py_bin,
+            backend,
+            &target_main,
+            target_mtp,
+            state.config.port_main_internal,
+            &state.config.prefill_step_size,
+            &state.config.thinking_budget,
+            &state.config.log_dir,
+        )
+        .await
+    {
+        Ok(()) => {
+            {
+                let mut active = state.last_active_model.lock().await;
+                *active = "main".to_string();
+            }
+            record_swap(&state).await;
+            Ok(Json(json!({
+                "status": "stopped",
+                "active_model": "main"
+            })))
+        }
+        Err(e) => {
+            {
+                let mut active = state.last_active_model.lock().await;
+                *active = "none".to_string();
+            }
+            Err((StatusCode::INTERNAL_SERVER_ERROR, e))
+        }
     }
 }
 
@@ -1273,6 +1579,9 @@ async fn handle_main_proxy(
     let mut headers = headers;
     headers.remove("authorization");
 
+    // [idle] 프록시 요청이 도착했으므로 유휴 기준점을 갱신한다
+    *state.last_activity.lock().await = std::time::Instant::now();
+
     // 0. 요청 모델은 항상 현재 메인 모델(Qwen4-35B-A3B via oMLX)로 단일 라우팅
     let explicit_backend = if !body.is_empty() {
         serde_json::from_slice::<Value>(&body)
@@ -1295,6 +1604,16 @@ async fn handle_main_proxy(
     // 1. 필요한 경우 Main 모델로 스왑 복귀 또는 엔진(dspark ↔ vlm) 전환
     {
         let _lock = state.swap_lock.lock().await;
+        if state.process_mgr.is_trellis_running().await {
+            if state.process_mgr.is_trellis_busy(&state.config.log_dir).await {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "TRELLIS.2 is actively generating a 3D model. Wait for it to finish or stop it in the TRELLIS Web UI.".to_string(),
+                ));
+            }
+            info!("🔄 TRELLIS.2 is idle — auto-swapping back to Main LLM for incoming request...");
+            state.process_mgr.stop_trellis().await;
+        }
         let mut active = state.last_active_model.lock().await;
         let mut current_main = state.current_main_model.lock().await;
         let mut current_backend = state.current_main_backend.lock().await;
@@ -1459,6 +1778,12 @@ mod http_tests {
             token_stats: Arc::new(Mutex::new(TokenStats::default())),
             token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
             token_write_lock: Arc::new(Mutex::new(())),
+            last_activity: Arc::new(Mutex::new(std::time::Instant::now())),
+            idle_enabled: Arc::new(std::sync::atomic::AtomicBool::new(conf.idle_enable)),
+            idle_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(conf.idle_timeout_secs)),
+            idle_check_interval_secs: Arc::new(std::sync::atomic::AtomicU64::new(
+                conf.idle_check_interval_secs,
+            )),
         }
     }
 
@@ -2060,6 +2385,98 @@ mod http_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(*state.last_active_model.lock().await, "main");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -------------------------------------------------------------------------
+    // [idle] 유휴 자동 언로드 엔드포인트 테스트
+    // -------------------------------------------------------------------------
+
+    /// GET /v1/system/idle: 현재 설정 상태 반환 (기본 비활성)
+    #[tokio::test]
+    async fn test_idle_get_returns_state() {
+        let (state, path) = state_with_temp_store();
+        let resp = create_main_router(state)
+            .oneshot(control_request(
+                "/v1/system/idle",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["enable"].as_bool(), Some(false));
+        assert!(v["timeout_secs"].as_u64().unwrap() >= 60);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// POST /v1/system/idle: 토글이 런타임 상태에 즉시 반영된다
+    #[tokio::test]
+    async fn test_idle_post_toggles_runtime_state() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/idle")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(
+                        json!({ "enable": true, "timeout_secs": 300 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["enable"].as_bool(), Some(true));
+        assert_eq!(v["timeout_secs"].as_u64(), Some(300));
+        assert_eq!(
+            state.idle_enabled.load(std::sync::atomic::Ordering::Relaxed),
+            true
+        );
+
+        // 너무 짧은 timeout은 400 (기동 중인 모델을 중간에 내리지 않도록)
+        let resp = create_main_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/system/idle")
+                    .header(HOST, "localhost:1234")
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from(json!({ "timeout_secs": 10 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 유휴 엔드포인트도 컨트롤 플레인 가드 대상 (비루프백 거부)
+    #[tokio::test]
+    async fn test_idle_endpoint_is_loopback_only() {
+        let (state, path) = state_with_temp_store();
+        let resp = create_main_router(state)
+            .oneshot(control_request(
+                "/v1/system/idle",
+                "203.0.113.7:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let _ = std::fs::remove_file(&path);
     }
 

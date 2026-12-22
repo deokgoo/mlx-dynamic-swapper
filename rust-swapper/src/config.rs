@@ -11,8 +11,10 @@ pub struct TomlConfig {
     pub server: Option<ServerSection>,
     pub models: Option<ModelsSection>,
     pub comfyui: Option<ComfySection>,
+    pub trellis: Option<TrellisSection>,
     pub paths: Option<PathsSection>,
     pub cjk_penalty: Option<CjkPenaltySection>,
+    pub idle: Option<IdleSection>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -68,6 +70,14 @@ pub struct ComfySection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct TrellisSection {
+    pub bin: Option<String>,
+    pub work_dir: Option<String>,
+    pub port: Option<u16>,
+    pub preload: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct PathsSection {
     pub python_bin: Option<String>,
     pub omlx_bin: Option<String>,
@@ -84,6 +94,16 @@ pub struct CjkPenaltySection {
     pub enable: Option<bool>,
     pub mode: Option<String>,
     pub delta: Option<String>,
+}
+
+/// 유휴 자동 언로드 설정: 지정 시간 동안 프록시 요청이 없으면 메인 모델을
+/// 종료해 Metal VRAM을 반환한다. 다음 프록시 요청이 들어오면 자동으로 재기동된다.
+/// 런타임에는 GET/POST /v1/system/idle(데스크톱 앱 토글)로 즉시 변경 가능하다.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct IdleSection {
+    pub enable: Option<bool>,
+    pub timeout_secs: Option<u64>,
+    pub check_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +125,11 @@ pub struct Config {
     pub comfy_output_dir: PathBuf,
     pub comfy_workflows_dir: PathBuf,
 
+    pub trellis_bin: PathBuf,
+    pub trellis_work_dir: PathBuf,
+    pub trellis_port: u16,
+    pub trellis_preload: String,
+
     pub log_dir: PathBuf,
     pub prefill_step_size: String,
     pub thinking_budget: String,
@@ -113,6 +138,12 @@ pub struct Config {
     pub cjk_penalty_enabled: bool,
     pub cjk_penalty_mode: String,
     pub cjk_penalty_delta: String,
+
+    /// 유휴 자동 언로드: enable이면 timeout_secs 동안 프록시 요청이 없을 때
+    /// 메인 모델을 내리고, 다음 요청 시 자동 재기동한다.
+    pub idle_enable: bool,
+    pub idle_timeout_secs: u64,
+    pub idle_check_interval_secs: u64,
 
     /// Bearer 인증 키 목록 (env `SWAPPER_API_KEY` > toml `[server] api_key`).
     /// toml은 문자열 배열이 정식 형태, env는 콤마 구분. trim된 형태로 보관한다.
@@ -177,6 +208,7 @@ impl Config {
         let srv = toml_cfg.server.unwrap_or_default();
         let mdl = toml_cfg.models.unwrap_or_default();
         let cmf = toml_cfg.comfyui.unwrap_or_default();
+        let trl = toml_cfg.trellis.unwrap_or_default();
         let pts = toml_cfg.paths.unwrap_or_default();
         let cjk = toml_cfg.cjk_penalty.unwrap_or_default();
 
@@ -261,6 +293,30 @@ impl Config {
             .or_else(|| cmf.workflows_dir.map(|p| expand_tilde(&p, &home_path)))
             .unwrap_or_else(|| home_path.join("ComfyUI/workflows"));
 
+        // 4b. TRELLIS.2 3D Web UI
+        let trellis_work_dir = std::env::var("TRELLIS_WORK_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| trl.work_dir.map(|p| expand_tilde(&p, &home_path)))
+            .unwrap_or_else(|| home_path.join("Documents/develop/trellis-silicon"));
+
+        let trellis_bin = std::env::var("TRELLIS_BIN")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| trl.bin.map(|p| expand_tilde(&p, &home_path)))
+            .unwrap_or_else(|| trellis_work_dir.join(".venv/bin/trellis-silicon-web"));
+
+        let trellis_port = std::env::var("TRELLIS_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(trl.port)
+            .unwrap_or(7860);
+
+        let trellis_preload = std::env::var("TRELLIS_PRELOAD")
+            .ok()
+            .or(trl.preload)
+            .unwrap_or_else(|| "512".to_string());
+
         // 5. System / Logs
         let log_dir = std::env::var("MLX_LOG_DIR")
             .ok()
@@ -301,6 +357,26 @@ impl Config {
             .or(cjk.delta)
             .unwrap_or_else(|| "-5.0".to_string());
 
+        // 6b. 유휴 자동 언로드 (기본 비활성 — 명시적으로 켤 때만 동작)
+        let idle = toml_cfg.idle.unwrap_or_default();
+        let idle_enable = std::env::var("IDLE_UNLOAD_ENABLE")
+            .ok()
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .or(idle.enable)
+            .unwrap_or(false);
+
+        let idle_timeout_secs = std::env::var("IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(idle.timeout_secs)
+            .unwrap_or(1800);
+
+        let idle_check_interval_secs = std::env::var("IDLE_CHECK_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(idle.check_interval_secs)
+            .unwrap_or(30);
+
         // 7. Bearer 인증 키 (터널 외부 노출 방지용).
         // toml은 문자열 배열이 정식 형태(단일 문자열 하위호환),
         // env는 문자열일 수밖에 없어 콤마 구분을 쓴다.
@@ -325,6 +401,10 @@ impl Config {
             comfy_input_dir,
             comfy_output_dir,
             comfy_workflows_dir,
+            trellis_bin,
+            trellis_work_dir,
+            trellis_port,
+            trellis_preload,
             log_dir,
             prefill_step_size,
             thinking_budget,
@@ -332,6 +412,9 @@ impl Config {
             cjk_penalty_enabled,
             cjk_penalty_mode,
             cjk_penalty_delta,
+            idle_enable,
+            idle_timeout_secs,
+            idle_check_interval_secs,
             api_keys,
         }
     }
@@ -399,5 +482,21 @@ mod tests {
         assert!(parse_api_keys(None).is_empty());
         assert!(parse_api_keys(Some("")).is_empty());
         assert!(parse_api_keys(Some(",, ,")).is_empty());
+    }
+
+    #[test]
+    fn toml_idle_section_parses() {
+        let parsed: TomlConfig = toml::from_str(
+            "[idle]\nenable = true\ntimeout_secs = 600\ncheck_interval_secs = 15\n",
+        )
+        .expect("toml must parse");
+        let idle = parsed.idle.expect("idle section");
+        assert_eq!(idle.enable, Some(true));
+        assert_eq!(idle.timeout_secs, Some(600));
+        assert_eq!(idle.check_interval_secs, Some(15));
+
+        // 섹션이 없으면 None (기본값은 Config::from_env에서 적용)
+        let parsed: TomlConfig = toml::from_str("[server]\n").unwrap();
+        assert!(parsed.idle.is_none());
     }
 }

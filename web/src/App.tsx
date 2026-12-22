@@ -36,6 +36,8 @@ interface SystemStats {
   active_model: string;
   main_running: boolean;
   comfy_running?: boolean;
+  trellis_running?: boolean;
+  trellis_url?: string;
   is_locked?: boolean;
 }
 
@@ -118,6 +120,8 @@ export default function App() {
             active_model: statusData.active_model || 'main',
             main_running: statusData.main_running ?? true,
             comfy_running: statusData.comfy_running ?? false,
+            trellis_running: statusData.trellis_running ?? false,
+            trellis_url: statusData.trellis_url || 'http://127.0.0.1:7860',
             is_locked: false,
           });
         }
@@ -218,6 +222,58 @@ export default function App() {
     }
   };
 
+  // TRELLIS.2 3D Web UI 스왑 기동 (LLM 중지 + 프리로드 + 웹 자동 오픈)
+  const handleTrellisStart = async () => {
+    setActionLoading('trellis-start');
+    addLog('swap', '🧊 TRELLIS.2 3D Swap: Stopping LLM -> Launching Web UI & preloading 512');
+    try {
+      const res = await fetch('/v1/trellis/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const url = data.url || 'http://127.0.0.1:7860';
+        addLog('success', `✔ TRELLIS.2 ready at ${url} (preloading ${data.preload || '512'})`);
+        setActionResult(`TRELLIS.2 ready: ${url}`);
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else {
+        addLog('warn', `TRELLIS.2 start error: ${data.message || JSON.stringify(data)}`);
+      }
+      fetchStats();
+    } catch (err: any) {
+      addLog('warn', `TRELLIS.2 network error: ${err.message}`);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  // TRELLIS.2 종료 및 메인 LLM 복원
+  const handleTrellisStop = async () => {
+    setActionLoading('trellis-stop');
+    addLog('swap', '🤖 Stopping TRELLIS.2 -> Restoring Main LLM...');
+    try {
+      const res = await fetch('/v1/trellis/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        addLog('success', '✔ Returned to Main LLM (TRELLIS VRAM 100% freed)');
+        setActionResult('Restored Main LLM');
+      } else {
+        addLog('warn', `TRELLIS.2 stop error: ${data.message || JSON.stringify(data)}`);
+      }
+      fetchStats();
+    } catch (err: any) {
+      addLog('warn', `TRELLIS.2 stop network error: ${err.message}`);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   // 엔드포인트 클립보드 복사
   const copyEndpoint = (url: string) => {
     navigator.clipboard.writeText(url);
@@ -231,6 +287,8 @@ export default function App() {
 
   const isMainActive = stats?.active_model === 'main';
   const isComfyActive = stats?.comfy_running || stats?.active_model === 'comfyui';
+  const isTrellisActive = stats?.trellis_running || stats?.active_model === 'trellis';
+  const trellisUrl = stats?.trellis_url || 'http://127.0.0.1:7860';
 
   return (
     <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '32px 24px' }}>
@@ -567,6 +625,77 @@ export default function App() {
             <ImageIcon size={14} />
             Test Image Run
           </button>
+        </div>
+
+        {/* Layer 3: TRELLIS.2 3D Printing Pipeline */}
+        <div
+          className={`glass-panel ${isTrellisActive ? 'glass-panel-glow' : ''}`}
+          style={{
+            padding: '20px',
+            position: 'relative',
+            borderColor: isTrellisActive ? 'rgba(52, 211, 153, 0.5)' : 'var(--border-card)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+            <span className="badge badge-active">Track 3 • 3D Printing</span>
+            <span className={`badge ${isTrellisActive ? 'badge-online' : 'badge-idle'}`}>
+              <span className={`pulse-dot ${isTrellisActive ? 'pulse-green' : 'pulse-gray'}`}></span>
+              {isTrellisActive ? 'ACTIVE (Web UI Ready)' : 'IDLE (0 MB VRAM)'}
+            </span>
+          </div>
+
+          <h3 style={{ fontSize: '1.15rem', fontWeight: 700, marginBottom: '4px' }}>
+            TRELLIS.2-4B (Metal 3D)
+          </h3>
+          <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '16px' }}>
+            Image-to-3D Solid STL • Auto Preload 512
+          </p>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.8rem', marginBottom: '16px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: 'var(--text-muted)' }}>Web UI:</span>
+              <code>{trellisUrl}</code>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: 'var(--text-muted)' }}>Pipeline VRAM:</span>
+              <span>~17-23 GB (Zero Leak)</span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: 'var(--text-muted)' }}>Swap Mode:</span>
+              <span>Auto-Return on Idle (Busy-Safe)</span>
+            </div>
+          </div>
+
+          {!isTrellisActive ? (
+            <button
+              className="btn-action btn-primary"
+              style={{ width: '100%', justifyContent: 'center' }}
+              onClick={handleTrellisStart}
+              disabled={actionLoading !== null}
+            >
+              <Play size={14} />
+              {actionLoading === 'trellis-start' ? 'Swapping & Launching...' : '🧊 Launch TRELLIS.2 (Swap + Web)'}
+            </button>
+          ) : (
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                className="btn-action btn-primary"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={() => window.open(trellisUrl, '_blank', 'noopener,noreferrer')}
+                disabled={actionLoading !== null}
+              >
+                🌐 Open Web
+              </button>
+              <button
+                className="btn-action"
+                style={{ flex: 1, justifyContent: 'center' }}
+                onClick={handleTrellisStop}
+                disabled={actionLoading !== null}
+              >
+                {actionLoading === 'trellis-stop' ? 'Restoring...' : '🤖 Return LLM'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

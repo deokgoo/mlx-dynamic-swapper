@@ -17,7 +17,7 @@ BOLD='\033[1m'
 NC='\033[0m' # No Color
 
 is_running() {
-    lsof -i :$PORT_MAIN -sTCP:LISTEN >/dev/null 2>&1
+    [ -n "$(get_manager_pid)" ] && curl -sf --max-time 1 "http://127.0.0.1:$PORT_MAIN/health" >/dev/null 2>&1
 }
 
 get_manager_pid() {
@@ -315,6 +315,27 @@ case "$1" in
     dashboard|web|ui)
         echo -e "${GREEN}🚀 Opening MLX Swapper React Dashboard...${NC}"
         open "http://127.0.0.1:1234/dashboard/"
+        ;;
+    trellis|3d)
+        if [ "$2" = "stop" ] || [ "$2" = "off" ]; then
+            echo -e "${YELLOW}🤖 Stopping TRELLIS.2 and restoring Main LLM...${NC}"
+            curl -s -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
+                -H "Content-Type: application/json" -d '{}'
+            echo ""
+        else
+            echo -e "${GREEN}🧊 Swapping LLM -> TRELLIS.2 3D Web UI (with 512 preload)...${NC}"
+            RESP=$(curl -s -X POST "http://127.0.0.1:1234/v1/trellis/start" \
+                -H "Content-Type: application/json" -d '{}')
+            echo "$RESP"
+            URL=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('url','http://127.0.0.1:7860'))" 2>/dev/null || echo "http://127.0.0.1:7860")
+            open "$URL"
+        fi
+        ;;
+    llm)
+        echo -e "${YELLOW}🤖 Restoring Main LLM (stopping TRELLIS.2 if running)...${NC}"
+        curl -s -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
+            -H "Content-Type: application/json" -d '{}'
+        echo ""
         ;;
     engine|backend)
         engine_mlx "$2"

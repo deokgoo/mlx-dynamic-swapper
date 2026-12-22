@@ -32,6 +32,7 @@ pub struct ManagedProcess {
 pub struct ProcessManager {
     main_proc: Arc<Mutex<Option<ManagedProcess>>>,
     comfy_proc: Arc<Mutex<Option<ManagedProcess>>>,
+    trellis_proc: Arc<Mutex<Option<ManagedProcess>>>,
 }
 
 /// oMLX `--model-dir` 안에 `model_path`가 보이도록 보장한다 (차단 2).
@@ -121,6 +122,7 @@ impl ProcessManager {
         Self {
             main_proc: Arc::new(Mutex::new(None)),
             comfy_proc: Arc::new(Mutex::new(None)),
+            trellis_proc: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -482,6 +484,109 @@ impl ProcessManager {
         Self::terminate_process(&mut *lock).await;
     }
 
+    /// TRELLIS.2 3D Web UI 기동 (백그라운드 모델 프리로드 포함)
+    pub async fn start_trellis(
+        &self,
+        trellis_bin: &Path,
+        work_dir: &Path,
+        port: u16,
+        preload: &str,
+        swapper_port: u16,
+        log_dir: &Path,
+    ) -> Result<(), String> {
+        let mut lock = self.trellis_proc.lock().await;
+        if reap_if_dead(&mut lock) {
+            return Ok(());
+        }
+
+        if !trellis_bin.exists() {
+            return Err(format!(
+                "TRELLIS binary not found: {} (check [trellis] bin in config.toml)",
+                trellis_bin.display()
+            ));
+        }
+        if !work_dir.exists() {
+            return Err(format!(
+                "TRELLIS work_dir not found: {} (check [trellis] work_dir in config.toml)",
+                work_dir.display()
+            ));
+        }
+
+        self.wait_for_port_release(port, 5.0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        info!(
+            target: "process",
+            "🧊 Starting TRELLIS.2 Web UI on port {} (preload={:?})...",
+            port, preload
+        );
+
+        let _ = std::fs::create_dir_all(log_dir);
+        let out_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("trellis.log"))
+            .map_err(|e| e.to_string())?;
+        let err_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("trellis.error.log"))
+            .map_err(|e| e.to_string())?;
+
+        let mut cmd = Command::new(trellis_bin);
+        cmd.current_dir(work_dir)
+            .arg("--port")
+            .arg(port.to_string())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("TRELLIS_PORT", port.to_string())
+            .env("TRELLIS_BUSY_FILE", log_dir.join("trellis.busy"))
+            .env("MLX_SWAPPER_URL", format!("http://127.0.0.1:{}", swapper_port))
+            .stdout(out_file)
+            .stderr(err_file);
+
+        let preload_trimmed = preload.trim();
+        if !preload_trimmed.is_empty() {
+            cmd.arg("--preload")
+                .arg(preload_trimmed)
+                .env("TRELLIS_PRELOAD", preload_trimmed);
+        }
+
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn TRELLIS.2 Web UI: {}", e))?;
+        let pid = child.id().unwrap_or(0) as i32;
+
+        *lock = Some(ManagedProcess {
+            child,
+            pgid: pid,
+            port,
+        });
+
+        drop(lock);
+
+        if self.wait_for_port(port, 30.0).await {
+            info!(target: "process", "✔ TRELLIS.2 Web UI is READY on port {}", port);
+            Ok(())
+        } else {
+            Self::terminate_if_pid(&self.trellis_proc, pid).await;
+            Err(format!("TRELLIS.2 Web UI timed out waiting for port {}", port))
+        }
+    }
+
+    /// TRELLIS.2 3D Web UI 중지 (Metal VRAM 즉각 반환)
+    pub async fn stop_trellis(&self) {
+        let mut lock = self.trellis_proc.lock().await;
+        Self::terminate_process(&mut *lock).await;
+    }
+
     /// 상태 조회 (죽은 자식은 슬롯에서 제거하고 false 보고)
     pub async fn is_main_running(&self) -> bool {
         reap_if_dead(&mut *self.main_proc.lock().await)
@@ -489,6 +594,38 @@ impl ProcessManager {
 
     pub async fn is_comfy_running(&self) -> bool {
         reap_if_dead(&mut *self.comfy_proc.lock().await)
+    }
+
+    pub async fn is_trellis_running(&self) -> bool {
+        reap_if_dead(&mut *self.trellis_proc.lock().await)
+    }
+
+    /// TRELLIS.2가 현재 실제 3D 생성 작업을 수행 중인지(trellis.busy + 살아있는 PID) 확인한다.
+    pub async fn is_trellis_busy(&self, log_dir: &Path) -> bool {
+        let busy_path = log_dir.join("trellis.busy");
+        let running_pid = {
+            let mut lock = self.trellis_proc.lock().await;
+            if reap_if_dead(&mut lock) {
+                lock.as_ref().and_then(|p| p.child.id())
+            } else {
+                None
+            }
+        };
+        let Some(live_pid) = running_pid else {
+            let _ = std::fs::remove_file(&busy_path);
+            return false;
+        };
+        match std::fs::read_to_string(&busy_path) {
+            Ok(content) => {
+                if content.trim().parse::<u32>().ok() == Some(live_pid) {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(&busy_path);
+                    false
+                }
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn get_main_pid(&self) -> Option<u32> {

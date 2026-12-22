@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Dashboard,
+  IdleState,
   PLUGIN_DESCS,
   PLUGIN_LABELS,
   PluginStates,
   TokenMeta,
   getDashboard,
+  getIdle,
   hidePopup,
   issueToken,
   listTokens,
+  openUrl,
   restartSwapper,
   revokeToken,
+  setIdle,
+  startTrellis,
+  stopTrellis,
   togglePlugin,
 } from "./api";
 
@@ -24,6 +30,7 @@ export default function App() {
   const [dash, setDash] = useState<Dashboard | null>(null);
   const [plugins, setPlugins] = useState<PluginStates | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
+  const [trellisBusy, setTrellisBusy] = useState<"starting" | "stopping" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
@@ -66,12 +73,77 @@ export default function App() {
     }
   };
 
+  const handleStartTrellis = async () => {
+    if (trellisBusy) return;
+    setTrellisBusy("starting");
+    setError(null);
+    try {
+      await startTrellis();
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTrellisBusy(null);
+    }
+  };
+
+  const handleStopTrellis = async () => {
+    if (trellisBusy) return;
+    setTrellisBusy("stopping");
+    setError(null);
+    try {
+      await stopTrellis();
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTrellisBusy(null);
+    }
+  };
+
   // --- API token management ---
   const [tokens, setTokens] = useState<TokenMeta[]>([]);
   const [tokensOpen, setTokensOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [issuedKey, setIssuedKey] = useState<string | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
+
+  // --- Idle auto-unload ---
+  const [idle, setIdleState] = useState<IdleState | null>(null);
+  const [idleBusy, setIdleBusy] = useState(false);
+
+  const refreshIdle = useCallback(async () => {
+    try {
+      setIdleState(await getIdle());
+    } catch {
+      // daemon offline — keep last known state
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshIdle();
+    const id = setInterval(refreshIdle, 5000);
+    return () => clearInterval(id);
+  }, [refreshIdle]);
+
+  const handleIdleToggle = async () => {
+    if (!idle || idleBusy) return;
+    setIdleBusy(true);
+    try {
+      setIdleState(await setIdle(!idle.enable));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIdleBusy(false);
+    }
+  };
+
+  const fmtIdleTimeout = (secs: number) => {
+    if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}시간`;
+    if (secs >= 60) return `${Math.round(secs / 60)}분`;
+    return `${secs}초`;
+  };
 
   const refreshTokens = useCallback(async () => {
     try {
@@ -153,6 +225,40 @@ export default function App() {
           )}
           {dash?.main_running && <span className="tag">main</span>}
           {dash?.compact_running && <span className="tag">compact</span>}
+          {dash?.trellis_running && <span className="tag">trellis-3d</span>}
+        </div>
+        <div style={{ display: "flex", gap: "8px", marginTop: "10px" }}>
+          {!dash?.trellis_running ? (
+            <button
+              className="restart-btn"
+              style={{ flex: 1 }}
+              onClick={handleStartTrellis}
+              disabled={!online || trellisBusy !== null}
+            >
+              {trellisBusy === "starting"
+                ? "⏳ LLM 스왑 & TRELLIS 기동 중..."
+                : "🧊 TRELLIS.2 3D 열기 (스왑+웹)"}
+            </button>
+          ) : (
+            <>
+              <button
+                className="restart-btn"
+                style={{ flex: 1 }}
+                onClick={() => openUrl(dash.trellis_url || "http://127.0.0.1:7860")}
+                disabled={trellisBusy !== null}
+              >
+                🌐 3D Web 열기
+              </button>
+              <button
+                className="restart-btn"
+                style={{ flex: 1 }}
+                onClick={handleStopTrellis}
+                disabled={trellisBusy !== null}
+              >
+                {trellisBusy === "stopping" ? "⏳ LLM 복원 중..." : "🤖 LLM으로 복귀"}
+              </button>
+            </>
+          )}
         </div>
       </section>
 
@@ -193,6 +299,29 @@ export default function App() {
             <div className="stat-value">{fmt(dash?.swaps ?? 0)}</div>
             <div className="stat-label">swaps</div>
           </div>
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="card-row">
+          <div className="plugin-info">
+            <div className="card-label">유휴 자동 언로드</div>
+            <div className="plugin-desc">
+              {idle
+                ? idle.enable
+                  ? `${fmtIdleTimeout(idle.timeout_secs)} 미사용 시 모델 종료 · 요청 시 자동 재기동`
+                  : `꺼짐 — 켜면 ${fmtIdleTimeout(idle.timeout_secs)} 미사용 시 모델 종료`
+                : "--"}
+            </div>
+          </div>
+          <button
+            className={`switch ${idle?.enable ? "switch-on" : ""} ${idleBusy ? "switch-busy" : ""}`}
+            onClick={handleIdleToggle}
+            disabled={idleBusy || !idle}
+            aria-label="유휴 자동 언로드"
+          >
+            <span className="switch-knob" />
+          </button>
         </div>
       </section>
 

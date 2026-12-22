@@ -12,6 +12,8 @@ export interface Dashboard {
   active_model: string;
   main_running: boolean;
   compact_running: boolean;
+  trellis_running: boolean;
+  trellis_url: string;
   is_locked: boolean;
   memory_used_gb: number;
   memory_total_gb: number;
@@ -54,6 +56,34 @@ export function restartSwapper(): Promise<void> {
 
 export function hidePopup(): Promise<void> {
   return invoke<void>("hide_popup");
+}
+
+export function startTrellis(): Promise<string> {
+  return invoke<string>("start_trellis");
+}
+
+export function stopTrellis(): Promise<void> {
+  return invoke<void>("stop_trellis");
+}
+
+export function openUrl(url: string): Promise<void> {
+  return invoke<void>("open_url", { url });
+}
+
+export interface IdleState {
+  enable: boolean;
+  timeout_secs: number;
+  check_interval_secs: number;
+  idle_secs: number;
+  main_running: boolean;
+}
+
+export function getIdle(): Promise<IdleState> {
+  return invoke<IdleState>("get_idle");
+}
+
+export function setIdle(enable: boolean, timeoutSecs?: number): Promise<IdleState> {
+  return invoke<IdleState>("set_idle", { enable, timeoutSecs: timeoutSecs ?? null });
 }
 
 export interface TokenMeta {
