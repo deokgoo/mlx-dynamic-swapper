@@ -854,10 +854,14 @@ async fn set_idle_state(
 
     if let Some(timeout) = req.timeout_secs {
         // 너무 짧은 값은 기동 중인 모델을 중간에 내릴 수 있다 (oMLX 기동 최대 60s)
-        if timeout < 60 || timeout > 86_400 {
+        if !(config::IDLE_TIMEOUT_MIN_SECS..=config::IDLE_TIMEOUT_MAX_SECS).contains(&timeout) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "timeout_secs must be between 60 and 86400".to_string(),
+                format!(
+                    "timeout_secs must be between {} and {}",
+                    config::IDLE_TIMEOUT_MIN_SECS,
+                    config::IDLE_TIMEOUT_MAX_SECS
+                ),
             ));
         }
         state.idle_timeout_secs.store(timeout, Relaxed);
