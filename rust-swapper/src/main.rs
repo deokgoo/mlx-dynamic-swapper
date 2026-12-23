@@ -1406,6 +1406,14 @@ async fn handle_trellis_start(
         return Err(generation_busy_conflict());
     }
 
+    // 스왑 전 검증: 바이너리/작업 디렉터리/포트 점유가 잘못됐으면
+    // 멀쩡한 main/comfy를 내리지 않고 그대로 실패한다.
+    process::validate_trellis_paths(&state.config.trellis_bin, &state.config.trellis_work_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    process::check_trellis_port_free(state.config.trellis_port)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
     info!("🧊 TRELLIS.2 start requested! Swapping Main LLM out...");
     state.process_mgr.stop_main().await;
     state.process_mgr.stop_comfy().await;

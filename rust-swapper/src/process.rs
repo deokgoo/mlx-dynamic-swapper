@@ -117,6 +117,38 @@ fn reap_if_dead(slot: &mut Option<ManagedProcess>) -> bool {
     }
 }
 
+/// TRELLIS 기동 전 경로 검증. 메인 모델을 내리기 전에 호출해야
+/// 바이너리 누락 같은 설정 오류로 멀쩡한 main을 죽이지 않는다.
+pub fn validate_trellis_paths(trellis_bin: &Path, work_dir: &Path) -> Result<(), String> {
+    if !trellis_bin.is_file() {
+        return Err(format!(
+            "TRELLIS binary not found: {} (check [trellis] bin in config.toml)",
+            trellis_bin.display()
+        ));
+    }
+    if !work_dir.is_dir() {
+        return Err(format!(
+            "TRELLIS work_dir not found: {} (check [trellis] work_dir in config.toml)",
+            work_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// TRELLIS 포트가 비어 있는지 확인한다. 남의 프로세스가 점유 중이면
+/// 자식은 bind 실패로 죽는데 포트 접속만으로 READY로 오판해 거짓 성공이
+/// 되므로, 스왑 전에 점유를 거부한다.
+pub async fn check_trellis_port_free(port: u16) -> Result<(), String> {
+    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    if TcpStream::connect(addr).await.is_ok() {
+        return Err(format!(
+            "TRELLIS port {} is already in use by another process; not swapping",
+            port
+        ));
+    }
+    Ok(())
+}
+
 impl ProcessManager {
     pub fn new() -> Self {
         Self {
@@ -499,20 +531,16 @@ impl ProcessManager {
             return Ok(());
         }
 
-        if !trellis_bin.exists() {
-            return Err(format!(
-                "TRELLIS binary not found: {} (check [trellis] bin in config.toml)",
-                trellis_bin.display()
-            ));
-        }
-        if !work_dir.exists() {
-            return Err(format!(
-                "TRELLIS work_dir not found: {} (check [trellis] work_dir in config.toml)",
-                work_dir.display()
-            ));
-        }
+        validate_trellis_paths(trellis_bin, work_dir)?;
 
-        self.wait_for_port_release(port, 5.0).await;
+        // 포트가 안 풀리면 남의 프로세스 점유다. 무시하고 spawn하면 자식은
+        // bind 실패로 죽고 포트 접속 성공만으로 거짓 READY가 된다.
+        if !self.wait_for_port_release(port, 5.0).await {
+            return Err(format!(
+                "TRELLIS port {} is already in use by another process; not starting",
+                port
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         info!(
@@ -572,13 +600,48 @@ impl ProcessManager {
 
         drop(lock);
 
-        if self.wait_for_port(port, 30.0).await {
-            info!(target: "process", "✔ TRELLIS.2 Web UI is READY on port {}", port);
-            Ok(())
-        } else {
-            Self::terminate_if_pid(&self.trellis_proc, pid).await;
-            Err(format!("TRELLIS.2 Web UI timed out waiting for port {}", port))
+        // 포트 접속 성공만으로는 부족하다: 남의 프로세스가 포트를 잡고 있으면
+        // 우리 자식은 bind 실패로 죽어 있는데도 접속은 성공한다.
+        // 대기 중 자식 사망을 감지하고, 포트 오픈 후에도 생존을 재확인한다.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+        loop {
+            if !self.is_trellis_child_alive(pid).await {
+                return Err(
+                    "TRELLIS.2 exited during startup (see trellis.error.log); \
+                     the port may be held by another process"
+                        .to_string(),
+                );
+            }
+            if TcpStream::connect(addr).await.is_ok() {
+                // bind 경합에서 진 자식이 뒤늦게 죽는 경우를 잡기 위한 짧은 정착 대기
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if self.is_trellis_child_alive(pid).await {
+                    info!(target: "process", "✔ TRELLIS.2 Web UI is READY on port {}", port);
+                    return Ok(());
+                }
+                return Err(
+                    "TRELLIS.2 exited during startup (see trellis.error.log); \
+                     the port may be held by another process"
+                        .to_string(),
+                );
+            }
+            if tokio::time::Instant::now() >= deadline {
+                Self::terminate_if_pid(&self.trellis_proc, pid).await;
+                return Err(format!("TRELLIS.2 Web UI timed out waiting for port {}", port));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// 슬롯의 자식이 지정 pid 그대로 살아있는지 확인한다 (죽었으면 슬롯 정리).
+    async fn is_trellis_child_alive(&self, pid: i32) -> bool {
+        let mut lock = self.trellis_proc.lock().await;
+        let matches = lock
+            .as_ref()
+            .map(|p| p.child.id() == Some(pid as u32))
+            .unwrap_or(false);
+        matches && reap_if_dead(&mut lock)
     }
 
     /// TRELLIS.2 3D Web UI 중지 (Metal VRAM 즉각 반환)
@@ -717,6 +780,99 @@ mod tests {
         assert!(!pm.is_main_running().await, "dead child must not report running");
         assert!(pm.main_proc.lock().await.is_none(), "slot must be cleared");
         assert_eq!(pm.get_main_pid().await, None);
+    }
+
+    #[test]
+    fn test_validate_trellis_paths() {
+        let root = temp_dir("trellis-paths");
+        let bin = root.join("trellis-silicon-web");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        assert!(validate_trellis_paths(&bin, &root).is_ok());
+        assert!(validate_trellis_paths(&root.join("nope"), &root).is_err());
+        assert!(validate_trellis_paths(&bin, &root.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_check_trellis_port_free_rejects_occupied() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(check_trellis_port_free(port).await.is_err());
+        drop(listener);
+        // 해제 직후에는 병렬 테스트가 같은 임시 포트를 재사용할 수 있어 재시도한다.
+        let mut free = false;
+        for _ in 0..50 {
+            if check_trellis_port_free(port).await.is_ok() {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(free, "released port must eventually report free");
+    }
+
+    fn write_executable(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_start_trellis_child_death_is_failure_not_timeout() {
+        // 자식이 즉시 죽으면 30초 타임아웃을 기다리지 않고 실패해야 한다.
+        let root = temp_dir("trellis-death");
+        let bin = root.join("trellis-silicon-web");
+        write_executable(&bin, "#!/bin/sh\nexit 1\n");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let pm = ProcessManager::new();
+        let started = tokio::time::Instant::now();
+        let res = pm
+            .start_trellis(&bin, &root, port, "512", 1234, &root)
+            .await;
+        assert!(res.is_err(), "dead child must be a failure: {res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "must fail fast on child death, took {:?}",
+            started.elapsed()
+        );
+        assert!(!pm.is_trellis_running().await);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_start_trellis_success_with_live_child() {
+        let root = temp_dir("trellis-ok");
+        let bin = root.join("trellis-silicon-web");
+        write_executable(
+            &bin,
+            "#!/usr/bin/env python3\n\
+             import os, socket, time\n\
+             s = socket.socket()\n\
+             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+             s.bind(('127.0.0.1', int(os.environ['TRELLIS_PORT'])))\n\
+             s.listen(5)\n\
+             while True:\n\
+             \x20   conn, _ = s.accept()\n\
+             \x20   conn.close()\n",
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let pm = ProcessManager::new();
+        pm.start_trellis(&bin, &root, port, "512", 1234, &root)
+            .await
+            .expect("live child binding the port must succeed");
+        assert!(pm.is_trellis_running().await);
+        pm.stop_trellis().await;
+        assert!(!pm.is_trellis_running().await);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
