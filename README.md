@@ -155,6 +155,38 @@ mlx restart
 mlx stop
 ```
 
+### Idle Auto-Unload & TRELLIS.2 3D Swap
+
+**Idle auto-unload** — after `timeout_secs` with no proxy requests, the main
+model is terminated to return Metal VRAM; the next proxy request restarts it
+automatically. Off by default; toggle at runtime from the tray app or
+`POST /v1/system/idle` (`{"enable": true, "timeout_secs": 1800}`).
+
+```toml
+[idle]
+enable = false              # env: IDLE_UNLOAD_ENABLE (true/1/on/yes only)
+timeout_secs = 1800         # env: IDLE_TIMEOUT_SECS, range 60..=86400 (clamped)
+check_interval_secs = 30    # env: IDLE_CHECK_INTERVAL_SECS, range 5..=3600 (clamped)
+```
+
+**TRELLIS.2 3D swap** — `mlx trellis` stops the main LLM and starts the
+TRELLIS.2 Web UI (with background preload); `mlx llm` stops TRELLIS and
+restores the main LLM. An incoming LLM request also swaps back automatically,
+unless TRELLIS is generating: while generating, TRELLIS must create the file
+named by the `TRELLIS_BUSY_FILE` env var (default `~/.mlx-server/trellis.busy`)
+containing the generating PID as one decimal line, and delete it when done.
+If that file exists, the daemon treats TRELLIS as busy and answers LLM
+requests with `503` instead of killing the generation. Swap requests made
+while the LLM is generating are rejected with `409`.
+
+```toml
+[trellis]
+bin = "~/Documents/develop/trellis-silicon/.venv/bin/trellis-silicon-web"  # env: TRELLIS_BIN
+work_dir = "~/Documents/develop/trellis-silicon"                          # env: TRELLIS_WORK_DIR
+port = 7860                                                               # env: TRELLIS_PORT
+preload = "512"                                                           # env: TRELLIS_PRELOAD
+```
+
 ### ComfyUI CLI Helper (`bin/comfy_swap.py`)
 ```bash
 # Text-to-Image (T2I)

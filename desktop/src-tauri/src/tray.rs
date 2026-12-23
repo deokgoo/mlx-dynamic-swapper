@@ -44,6 +44,8 @@ pub struct Dashboard {
     pub active_model: String,
     pub main_running: bool,
     pub compact_running: bool,
+    pub trellis_running: bool,
+    pub trellis_url: String,
     pub is_locked: bool,
     pub memory_used_gb: f64,
     pub memory_total_gb: f64,
@@ -65,6 +67,8 @@ impl Default for Dashboard {
             active_model: String::new(),
             main_running: false,
             compact_running: false,
+            trellis_running: false,
+            trellis_url: "http://127.0.0.1:7860".to_string(),
             is_locked: false,
             memory_used_gb: 0.0,
             memory_total_gb: 0.0,
@@ -463,6 +467,11 @@ pub fn get_dashboard() -> Dashboard {
     dash.active_model = json["active_model"].as_str().unwrap_or("").to_string();
     dash.main_running = json["main_running"].as_bool().unwrap_or(false);
     dash.compact_running = json["compact_running"].as_bool().unwrap_or(false);
+    dash.trellis_running = json["trellis_running"].as_bool().unwrap_or(false);
+    dash.trellis_url = json["trellis_url"]
+        .as_str()
+        .unwrap_or("http://127.0.0.1:7860")
+        .to_string();
     dash.is_locked = json["is_locked"].as_bool().unwrap_or(false);
 
     if let Some(mem) = json["system_memory"].as_object() {
@@ -533,6 +542,186 @@ pub fn hide_popup(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn restart_swapper() -> Result<(), String> {
     restart_daemon_internal()
+}
+
+/// Swap out Main LLM, start TRELLIS.2 Web UI with 512 preload, and open it in browser.
+#[tauri::command]
+pub async fn start_trellis() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
+        let resp = client
+            .post(format!("{DAEMON_BASE}/v1/trellis/start"))
+            .json(&serde_json::json!({}))
+            .send()
+            .map_err(|e| format!("daemon unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("TRELLIS start failed (HTTP {status}): {body}"));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .map_err(|e| format!("bad response: {e}"))?;
+        let url = json["url"]
+            .as_str()
+            .unwrap_or("http://127.0.0.1:7860")
+            .to_string();
+        let _ = Command::new("open").arg(&url).spawn();
+        Ok(url)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+/// Stop TRELLIS.2 Web UI and restore Main LLM.
+#[tauri::command]
+pub async fn stop_trellis() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
+        let resp = client
+            .post(format!("{DAEMON_BASE}/v1/trellis/stop"))
+            .json(&serde_json::json!({}))
+            .send()
+            .map_err(|e| format!("daemon unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("TRELLIS stop failed (HTTP {status}): {body}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+/// `http://127.0.0.1[:port][/path]` 형태만 허용한다.
+/// 번들 UI에서만 호출되지만, 임의 URL(외부 사이트, `open`이 여는 다른
+/// 스킴/앱)을 여는 통로가 되지 않도록 허용목록으로 제한한다.
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return true;
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let port_len = after_colon
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if port_len == 0 {
+            return false;
+        }
+        let tail = &after_colon[port_len..];
+        return tail.is_empty() || tail.starts_with('/');
+    }
+    false
+}
+
+/// Open a local URL in the user's default browser.
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    if !is_loopback_http_url(&url) {
+        return Err(format!("refusing to open non-loopback URL: {url}"));
+    }
+    Command::new("open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("failed to open {url}: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::is_loopback_http_url;
+
+    #[test]
+    fn allows_loopback_http() {
+        assert!(is_loopback_http_url("http://127.0.0.1"));
+        assert!(is_loopback_http_url("http://127.0.0.1:7860"));
+        assert!(is_loopback_http_url("http://127.0.0.1:1234/dashboard/"));
+        assert!(is_loopback_http_url("http://127.0.0.1/dashboard"));
+    }
+
+    #[test]
+    fn rejects_everything_else() {
+        assert!(!is_loopback_http_url("https://127.0.0.1:7860"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com"));
+        assert!(!is_loopback_http_url("http://127.0.0.1@evil.com"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:7860@evil.com"));
+        assert!(!is_loopback_http_url("http://localhost:7860"));
+        assert!(!is_loopback_http_url("file:///etc/passwd"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:abc"));
+        assert!(!is_loopback_http_url(""));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Idle auto-unload (daemon /v1/system/idle)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IdleState {
+    pub enable: bool,
+    pub timeout_secs: u64,
+    pub check_interval_secs: u64,
+    pub idle_secs: u64,
+    pub main_running: bool,
+}
+
+fn parse_idle_state(json: &serde_json::Value) -> Result<IdleState, String> {
+    Ok(IdleState {
+        enable: json["enable"].as_bool().unwrap_or(false),
+        timeout_secs: json["timeout_secs"].as_u64().unwrap_or(1800),
+        check_interval_secs: json["check_interval_secs"].as_u64().unwrap_or(30),
+        idle_secs: json["idle_secs"].as_u64().unwrap_or(0),
+        main_running: json["main_running"].as_bool().unwrap_or(false),
+    })
+}
+
+/// Current idle auto-unload state from the daemon.
+#[tauri::command]
+pub fn get_idle() -> Result<IdleState, String> {
+    let client = http_client();
+    let resp = client
+        .get(format!("{DAEMON_BASE}/v1/system/idle"))
+        .send()
+        .map_err(|e| format!("daemon unreachable: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("bad response: {e}"))?;
+    parse_idle_state(&json)
+}
+
+/// Toggle idle auto-unload on the daemon (runtime only; config.toml is the
+/// persistent default and is restored on daemon restart).
+#[tauri::command]
+pub fn set_idle(enable: bool, timeout_secs: Option<u64>) -> Result<IdleState, String> {
+    let client = http_client();
+    let resp = client
+        .post(format!("{DAEMON_BASE}/v1/system/idle"))
+        .json(&serde_json::json!({
+            "enable": enable,
+            "timeout_secs": timeout_secs,
+        }))
+        .send()
+        .map_err(|e| format!("daemon unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        return Err(format!("idle update failed (HTTP {status}): {body}"));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("bad response: {e}"))?;
+    parse_idle_state(&json)
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,7 @@ use crate::pipeline::response_scrub::{scrub_choice_contents, SseScrubStream};
 pub struct TrackedByteStream<S: Stream> {
     inner: S,
     permit: Option<OwnedSemaphorePermit>,
+    on_complete: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<S> Stream for TrackedByteStream<S>
@@ -54,6 +55,9 @@ where
         let polled = self.inner.poll_next_unpin(cx);
         if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
             self.permit = None; // 스트림 종료 → 슬롯 반환
+            if let Some(cb) = self.on_complete.take() {
+                cb();
+            }
         }
         polled
     }
@@ -69,16 +73,18 @@ fn wrap_stream<S>(
     base: S,
     permit: Option<OwnedSemaphorePermit>,
     on_usage: Option<Box<dyn Fn(u64, u64) + Send + 'static>>,
+    on_complete: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> BoxStream<'static, Result<Bytes, reqwest::Error>>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
 {
     match on_usage {
-        None => match permit {
-            None => Box::pin(base),
-            Some(p) => Box::pin(TrackedByteStream {
+        None => match (permit, on_complete) {
+            (None, None) => Box::pin(base),
+            (permit, on_complete) => Box::pin(TrackedByteStream {
                 inner: base,
-                permit: Some(p),
+                permit,
+                on_complete,
             }),
         },
         Some(cb) => {
@@ -115,6 +121,11 @@ where
                 if let Some((tin, tout)) = extract_usage(&acc) {
                     cb(tin, tout);
                 }
+                // 백엔드 스트림이 실제로 끝난 시점 (클라이언트 disconnect 포함).
+                // idle 기준점을 요청 시작이 아닌 완료 시점으로 갱신하기 위함이다.
+                if let Some(done) = on_complete {
+                    done();
+                }
             });
             Box::pin(ReceiverStream::new(rx))
         }
@@ -134,6 +145,7 @@ pub async fn forward_request_with_usage(
     payload: Option<Value>,
     permit: Option<OwnedSemaphorePermit>,
     on_usage: impl Fn(u64, u64) + Send + 'static,
+    on_complete: impl FnOnce() + Send + 'static,
 ) -> Result<Response, (StatusCode, String)> {
     forward_inner(
         client,
@@ -144,6 +156,7 @@ pub async fn forward_request_with_usage(
         payload,
         permit,
         Some(Box::new(on_usage)),
+        Some(Box::new(on_complete)),
     )
     .await
 }
@@ -157,7 +170,9 @@ async fn forward_inner(
     payload: Option<Value>,
     permit: Option<OwnedSemaphorePermit>,
     on_usage: Option<Box<dyn Fn(u64, u64) + Send + 'static>>,
+    on_complete: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> Result<Response, (StatusCode, String)> {
+    let mut on_complete = on_complete;
     let target_url = format!("http://127.0.0.1:{}{}", target_port, uri_path);
 
     let mut req_builder = client.request(method.clone(), &target_url);
@@ -182,7 +197,16 @@ async fn forward_inner(
         .map_err(|e| {
             error!(target: "proxy", "Failed to connect to internal model backend: {}", e);
             (StatusCode::BAD_GATEWAY, format!("Upstream connection failed: {}", e))
-        })?;
+        });
+    let upstream_resp = match upstream_resp {
+        Ok(resp) => resp,
+        Err(e) => {
+            if let Some(done) = on_complete.take() {
+                done();
+            }
+            return Err(e);
+        }
+    };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -222,7 +246,7 @@ async fn forward_inner(
     let body = if is_chat && is_sse {
         // SSE: 라인 단위로 파싱해 delta.content를 스크럽한 뒤 재직렬화
         let scrubbed = SseScrubStream::new(upstream_resp.bytes_stream());
-        Body::from_stream(wrap_stream(scrubbed, permit, on_usage))
+        Body::from_stream(wrap_stream(scrubbed, permit, on_usage, on_complete.take()))
     } else if is_chat && is_json {
         // 논-스트리밍 JSON: 전체 버퍼링 후 content 스크럽
         // (chat completion JSON은 통상 수 KB 이하 — 버퍼링 오버헤드 무해)
@@ -254,10 +278,16 @@ async fn forward_inner(
                         cb(tin, tout);
                     }
                 }
+                if let Some(done) = on_complete.take() {
+                    done();
+                }
                 Body::from(final_bytes)
             }
             Err(e) => {
                 error!(target: "proxy", "Failed to read upstream JSON body: {}", e);
+                if let Some(done) = on_complete.take() {
+                    done();
+                }
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("Upstream body read failed: {}", e),
@@ -265,7 +295,7 @@ async fn forward_inner(
             }
         }
     } else {
-        Body::from_stream(wrap_stream(upstream_resp.bytes_stream(), permit, on_usage))
+        Body::from_stream(wrap_stream(upstream_resp.bytes_stream(), permit, on_usage, on_complete.take()))
     };
 
     response_builder
@@ -340,7 +370,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             Some((Ok(Bytes::from_static(b"data: {}\n\n")), n + 1))
         });
-        let wrapped = wrap_stream(Box::pin(base), Some(permit), Some(Box::new(|_, _| {})));
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_cb = completed.clone();
+        let wrapped = wrap_stream(
+            Box::pin(base),
+            Some(permit),
+            Some(Box::new(|_, _| {})),
+            Some(Box::new(move || {
+                completed_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        );
         assert_eq!(sem.available_permits(), 0, "slot held while streaming");
 
         drop(wrapped); // 클라이언트 disconnect
@@ -358,6 +397,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(sem.available_permits(), 1, "permit released when backend ends");
+        assert!(
+            completed.load(std::sync::atomic::Ordering::SeqCst),
+            "on_complete must fire when backend stream ends, even after disconnect"
+        );
     }
 
     #[tokio::test]
@@ -375,6 +418,7 @@ mod tests {
             Some(Box::new(move |tin, tout| {
                 *usage_cb.lock().unwrap() = Some((tin, tout));
             })),
+            None,
         );
         let mut received = Vec::new();
         while let Some(chunk) = wrapped.next().await {

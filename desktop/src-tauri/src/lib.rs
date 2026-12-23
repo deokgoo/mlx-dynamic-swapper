@@ -21,6 +21,11 @@ pub fn run() {
       tray::toggle_plugin,
       tray::hide_popup,
       tray::restart_swapper,
+      tray::start_trellis,
+      tray::stop_trellis,
+      tray::open_url,
+      tray::get_idle,
+      tray::set_idle,
       tray::list_tokens,
       tray::issue_token,
       tray::revoke_token
