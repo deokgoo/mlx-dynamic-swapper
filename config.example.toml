@@ -45,6 +45,10 @@ workflows_dir = "~/ComfyUI/workflows"
 # TRELLIS.2 3D Web UI (Apple Silicon Metal)
 # One-click swap from mlx-swapper: stops main LLM, starts TRELLIS Web UI,
 # preloads the 512 pipeline in background, and opens the browser.
+# Busy contract: while generating, TRELLIS must create the file named by the
+# TRELLIS_BUSY_FILE env var (default <log_dir>/trellis.busy) containing the
+# generating PID as one decimal line, and delete it when done. If the file
+# exists, the daemon treats TRELLIS as busy and refuses auto swap-back (503).
 bin = "~/Documents/develop/trellis-silicon/.venv/bin/trellis-silicon-web"
 work_dir = "~/Documents/develop/trellis-silicon"
 port = 7860
@@ -83,7 +87,7 @@ delta = "-5.0"
 # Environment: IDLE_UNLOAD_ENABLE / IDLE_TIMEOUT_SECS / IDLE_CHECK_INTERVAL_SECS
 # 기본: 비활성 (false)
 enable = false
-# 유휴 기준 시간 (초). 기본 1800 = 30분. 범위 60~86400
+# 유휴 기준 시간 (초). 기본 1800 = 30분. 범위 60~86400 (밖이면 클램프+경고)
 timeout_secs = 1800
-# 모니터 확인 주기 (초). 기본 30
+# 모니터 확인 주기 (초). 기본 30. 범위 5~3600 (밖이면 클램프+경고)
 check_interval_secs = 30

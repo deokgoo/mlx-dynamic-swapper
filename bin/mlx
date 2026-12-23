@@ -67,6 +67,7 @@ stop_mlx() {
     pkill -f "mlx.*\.server" >/dev/null 2>&1
     pkill -f "omlx-server" >/dev/null 2>&1
     pkill -f "omlx serve" >/dev/null 2>&1
+    pkill -f "trellis-silicon-web" >/dev/null 2>&1
     sleep 1
 
     if ! is_running; then
@@ -77,6 +78,7 @@ stop_mlx() {
         pkill -9 -f "mlx.*\.server" >/dev/null 2>&1
         pkill -9 -f "omlx-server" >/dev/null 2>&1
         pkill -9 -f "omlx serve" >/dev/null 2>&1
+        pkill -9 -f "trellis-silicon-web" >/dev/null 2>&1
         echo -e "${YELLOW}✔ MLX Server force-killed. RAM freed.${NC}"
     fi
 }
@@ -319,13 +321,19 @@ case "$1" in
     trellis|3d)
         if [ "$2" = "stop" ] || [ "$2" = "off" ]; then
             echo -e "${YELLOW}🤖 Stopping TRELLIS.2 and restoring Main LLM...${NC}"
-            curl -s -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
-                -H "Content-Type: application/json" -d '{}'
+            if ! curl -sf --max-time 180 -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
+                -H "Content-Type: application/json" -d '{}'; then
+                echo -e "${RED}✖ Failed to stop TRELLIS.2 (daemon unreachable or restore failed).${NC}" >&2
+                exit 1
+            fi
             echo ""
         else
             echo -e "${GREEN}🧊 Swapping LLM -> TRELLIS.2 3D Web UI (with 512 preload)...${NC}"
-            RESP=$(curl -s -X POST "http://127.0.0.1:1234/v1/trellis/start" \
-                -H "Content-Type: application/json" -d '{}')
+            if ! RESP=$(curl -sf --max-time 180 -X POST "http://127.0.0.1:1234/v1/trellis/start" \
+                -H "Content-Type: application/json" -d '{}'); then
+                echo -e "${RED}✖ Failed to start TRELLIS.2 (daemon unreachable, generation in progress, or swap failed).${NC}" >&2
+                exit 1
+            fi
             echo "$RESP"
             URL=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('url','http://127.0.0.1:7860'))" 2>/dev/null || echo "http://127.0.0.1:7860")
             open "$URL"
@@ -333,8 +341,11 @@ case "$1" in
         ;;
     llm)
         echo -e "${YELLOW}🤖 Restoring Main LLM (stopping TRELLIS.2 if running)...${NC}"
-        curl -s -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
-            -H "Content-Type: application/json" -d '{}'
+        if ! curl -sf --max-time 180 -X POST "http://127.0.0.1:1234/v1/trellis/stop" \
+            -H "Content-Type: application/json" -d '{}'; then
+            echo -e "${RED}✖ Failed to restore Main LLM (daemon unreachable or restore failed).${NC}" >&2
+            exit 1
+        fi
         echo ""
         ;;
     engine|backend)
@@ -350,7 +361,7 @@ case "$1" in
         fi
         ;;
     help|-h|--help)
-        echo "Usage: mlx {start|stop|restart|status|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
+        echo "Usage: mlx {start|stop|restart|status|trellis [stop]|llm|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
         echo ""
         SWAPPER="$HOME/.mlx-server/bin/mlx-swapper"
         if [ -x "$SWAPPER" ]; then
@@ -361,7 +372,7 @@ case "$1" in
         fi
         ;;
     *)
-        echo "Usage: mlx {start|stop|restart|status|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
+        echo "Usage: mlx {start|stop|restart|status|trellis [stop]|llm|engine [status|omlx]|health|logs|top|dashboard|penalty status|on|off|multi|all|-p/--penalty(부트 플래그)|help}"
         echo "Run 'mlx help' for details."
         exit 1
         ;;

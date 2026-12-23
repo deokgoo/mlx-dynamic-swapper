@@ -419,13 +419,24 @@ fn print_help() {
     python_bin / main_py / port / input_dir / output_dir / workflows_dir
     (ComfyUI 경로 설정, 기본값은 ~/.mlx-server/config.example.toml 참조)
 
+  [trellis] TRELLIS.2 3D Web UI 스왑 — 메인 LLM을 내리고 TRELLIS를 띄운다.
+            (POST /v1/trellis/start|stop, `mlx trellis` / `mlx llm`)
+    bin       trellis-silicon-web 경로   env: TRELLIS_BIN
+    work_dir  TRELLIS 작업 디렉터리      env: TRELLIS_WORK_DIR
+    port      Web UI 포트 (기본 7860)    env: TRELLIS_PORT
+    preload   프리로드 파이프라인 (기본 "512")  env: TRELLIS_PRELOAD
+            생성 중에는 $MLX_LOG_DIR/trellis.busy 파일(내용: 생성 PID 한 줄)을
+            만들고 끝나면 지울 것 — 파일이 있으면 데몬이 busy로 간주해
+            자동 스왑 복귀를 503으로 거부한다 (TRELLIS_BUSY_FILE env로 경로 전달).
+
   [idle]    유휴 자동 언로드 — 오랫동안 LLM 요청이 없으면 메인 모델을 내리고
             Metal VRAM을 반환한다. 다음 프록시 요청이 들어오면 자동으로 재기동된다.
             (데스크톱 앱 트레이 팝업에서도 토글 가능: POST /v1/system/idle)
-    enable  true/false (기본 false)  env: IDLE_UNLOAD_ENABLE
-    timeout_secs        유휴 기준 시간 (기본 1800 = 30분, 범위 60~86400)
+    enable  true/false (기본 false)  env: IDLE_UNLOAD_ENABLE (true/1/on/yes만 활성)
+    timeout_secs        유휴 기준 시간 (기본 1800 = 30분, 범위 60~86400, 밖이면 클램프)
                                        env: IDLE_TIMEOUT_SECS
-    check_interval_secs 모니터 확인 주기 (기본 30)
+    check_interval_secs 모니터 확인 주기 (기본 30, 범위 5~3600, 밖이면 클램프)
+                                       env: IDLE_CHECK_INTERVAL_SECS
 
 예시 (~/.mlx-server/config.toml):
   [cjk_penalty]

@@ -600,14 +600,67 @@ pub async fn stop_trellis() -> Result<(), String> {
     .map_err(|e| format!("task join error: {e}"))?
 }
 
+/// `http://127.0.0.1[:port][/path]` 형태만 허용한다.
+/// 번들 UI에서만 호출되지만, 임의 URL(외부 사이트, `open`이 여는 다른
+/// 스킴/앱)을 여는 통로가 되지 않도록 허용목록으로 제한한다.
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return true;
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let port_len = after_colon
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        if port_len == 0 {
+            return false;
+        }
+        let tail = &after_colon[port_len..];
+        return tail.is_empty() || tail.starts_with('/');
+    }
+    false
+}
+
 /// Open a local URL in the user's default browser.
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
+    if !is_loopback_http_url(&url) {
+        return Err(format!("refusing to open non-loopback URL: {url}"));
+    }
     Command::new("open")
         .arg(&url)
         .spawn()
         .map_err(|e| format!("failed to open {url}: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::is_loopback_http_url;
+
+    #[test]
+    fn allows_loopback_http() {
+        assert!(is_loopback_http_url("http://127.0.0.1"));
+        assert!(is_loopback_http_url("http://127.0.0.1:7860"));
+        assert!(is_loopback_http_url("http://127.0.0.1:1234/dashboard/"));
+        assert!(is_loopback_http_url("http://127.0.0.1/dashboard"));
+    }
+
+    #[test]
+    fn rejects_everything_else() {
+        assert!(!is_loopback_http_url("https://127.0.0.1:7860"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com"));
+        assert!(!is_loopback_http_url("http://127.0.0.1@evil.com"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:7860@evil.com"));
+        assert!(!is_loopback_http_url("http://localhost:7860"));
+        assert!(!is_loopback_http_url("file:///etc/passwd"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:abc"));
+        assert!(!is_loopback_http_url(""));
+    }
 }
 
 // ---------------------------------------------------------------------------
