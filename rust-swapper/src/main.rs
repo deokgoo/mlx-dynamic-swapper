@@ -89,6 +89,21 @@ async fn acquire_generation_permit(
     }
 }
 
+/// 생성 슬롯이 하나라도 사용 중인지 (생성 진행 중 또는 스왑 대기 중).
+/// idle 모니터와 스왑 핸들러(trellis/comfy)가 같은 기준으로 판단한다.
+fn generation_in_progress(state: &AppState) -> bool {
+    state.generation_sem.available_permits() < MAX_CONCURRENT_GENERATIONS
+}
+
+/// 생성 중 스왑 거부 응답 (409). 생성 중인 메인 모델을 내리면 요청이 죽고
+/// 프록시 self-heal이 다른 모델과 공존 상태로 main을 부활시킬 수 있다.
+fn generation_busy_conflict() -> (StatusCode, String) {
+    (
+        StatusCode::CONFLICT,
+        "main model is generating; retry the swap after the current request finishes".to_string(),
+    )
+}
+
 /// 상수시간 문자열 비교 (길이 차이도 해시로 흡수해 타이밍 누출 방지).
 fn constant_time_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
@@ -126,7 +141,7 @@ fn spawn_idle_monitor(state: AppState) {
                 continue;
             }
             // 생성 중이면 언로드 금지 (슬롯이 전부 사용 중 = 요청 처리 중)
-            if state.generation_sem.available_permits() < MAX_CONCURRENT_GENERATIONS {
+            if generation_in_progress(&state) {
                 continue;
             }
             // comfy/trellis가 스왑을 점유 중이면 간섭 금지
@@ -146,7 +161,10 @@ fn spawn_idle_monitor(state: AppState) {
             if state.last_activity.lock().await.elapsed().as_secs() < timeout {
                 continue;
             }
-            if state.generation_sem.available_permits() < MAX_CONCURRENT_GENERATIONS {
+            if generation_in_progress(&state) {
+                continue;
+            }
+            if state.process_mgr.is_comfy_running().await || state.process_mgr.is_trellis_running().await {
                 continue;
             }
             if !state.process_mgr.is_main_running().await {
@@ -1273,6 +1291,10 @@ async fn handle_comfy_run(
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let _lock = state.swap_lock.lock().await;
+    // 생성 중이면 메인 모델을 내리지 않는다 (상호배제 + 생성 보호).
+    if generation_in_progress(&state) {
+        return Err(generation_busy_conflict());
+    }
     info!("🎨 ComfyUI run requested (action={})! Swapping Main model out...", action);
 
     // 1. LLM 모델 종료
@@ -1374,6 +1396,12 @@ async fn handle_trellis_start(
         })));
     }
 
+    // 생성 중이면 메인 모델을 내리지 않는다. 내리면 진행 중 요청이 죽고
+    // 프록시 self-heal이 TRELLIS와 공존 상태로 main을 부활시킨다.
+    if generation_in_progress(&state) {
+        return Err(generation_busy_conflict());
+    }
+
     info!("🧊 TRELLIS.2 start requested! Swapping Main LLM out...");
     state.process_mgr.stop_main().await;
     state.process_mgr.stop_comfy().await;
@@ -1439,6 +1467,8 @@ async fn handle_trellis_stop(
     let _lock = state.swap_lock.lock().await;
     info!("🤖 Returning from TRELLIS.2 to Main LLM...");
     state.process_mgr.stop_trellis().await;
+    // ComfyUI가 떠 있는 상태에서 main을 올리면 공존한다 — 함께 내린다.
+    state.process_mgr.stop_comfy().await;
 
     let target_main = state.current_main_model.lock().await.clone();
     let target_backend = state.current_main_backend.lock().await.clone();
@@ -1483,8 +1513,10 @@ async fn handle_trellis_stop(
 /// 외부 스크립트용 수동 스왑 락 (`POST /v1/swap/lock`)
 async fn handle_swap_lock(State(state): State<AppState>) -> impl IntoResponse {
     let _lock = state.swap_lock.lock().await;
+    // TRELLIS를 내리지 않고 ComfyUI를 올리면 공존한다.
+    state.process_mgr.stop_trellis().await;
     state.process_mgr.stop_main().await;
-    let _ = state
+    let start_res = state
         .process_mgr
         .start_comfy(
             &state.config.comfy_python_bin,
@@ -1497,20 +1529,27 @@ async fn handle_swap_lock(State(state): State<AppState>) -> impl IntoResponse {
         .await;
 
     let mut active = state.last_active_model.lock().await;
-    *active = "comfyui".to_string();
+    *active = if start_res.is_ok() {
+        "comfyui".to_string()
+    } else {
+        "none".to_string()
+    };
 
     Json(json!({"status": "locked", "target": "comfyui"}))
 }
 
 /// 외부 스크립트용 수동 스왑 언락 (`POST /v1/swap/unlock`)
 async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse {
+    let _lock = state.swap_lock.lock().await;
     state.process_mgr.stop_comfy().await;
+    // TRELLIS를 내리지 않고 main을 올리면 공존한다.
+    state.process_mgr.stop_trellis().await;
 
     let target_main = state.current_main_model.lock().await.clone();
     let target_backend = state.current_main_backend.lock().await.clone();
     let (py_bin, backend, target_mtp) = resolve_main_runtime(&state.config, &target_backend, &target_main);
 
-    let _ = state
+    let start_res = state
         .process_mgr
         .start_main(
             py_bin,
@@ -1525,7 +1564,11 @@ async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse 
         .await;
 
     let mut active = state.last_active_model.lock().await;
-    *active = "main".to_string();
+    *active = if start_res.is_ok() {
+        "main".to_string()
+    } else {
+        "none".to_string()
+    };
 
     Json(json!({"status": "unlocked", "active_model": "main"}))
 }
@@ -1601,7 +1644,12 @@ async fn handle_main_proxy(
     let (py_bin, backend, mtp_opt) =
         resolve_main_runtime(&state.config, &requested_backend, &requested_model_path);
 
-    // 1. 필요한 경우 Main 모델로 스왑 복귀 또는 엔진(dspark ↔ vlm) 전환
+    // 1. 생성 슬롯을 스왑보다 먼저 잡는다. 스왑 핸들러(trellis/comfy)가
+    //    "생성 중"을 permit 점유로 판단하므로, swap_lock 해제 후 permit을
+    //    잡는 짧은 창에서 메인 모델이 내려가는 경합을 없앤다.
+    let permit = acquire_generation_permit(&state).await?;
+
+    // 2. 필요한 경우 Main 모델로 스왑 복귀 또는 엔진(dspark ↔ vlm) 전환
     {
         let _lock = state.swap_lock.lock().await;
         if state.process_mgr.is_trellis_running().await {
@@ -1614,6 +1662,8 @@ async fn handle_main_proxy(
             info!("🔄 TRELLIS.2 is idle — auto-swapping back to Main LLM for incoming request...");
             state.process_mgr.stop_trellis().await;
         }
+        // 어떤 경로로든 ComfyUI가 남아 있으면 main 생성과 공존하므로 내린다.
+        state.process_mgr.stop_comfy().await;
         let mut active = state.last_active_model.lock().await;
         let mut current_main = state.current_main_model.lock().await;
         let mut current_backend = state.current_main_backend.lock().await;
@@ -1624,7 +1674,6 @@ async fn handle_main_proxy(
                 requested_model_path.file_name().unwrap_or_default(),
                 backend
             );
-            state.process_mgr.stop_comfy().await;
             if *current_main != requested_model_path || *current_backend != backend {
                 state.process_mgr.stop_main().await;
             }
@@ -1652,7 +1701,7 @@ async fn handle_main_proxy(
         }
     }
 
-    // 2. 바디 JSON 페이로드 가공 (A -> B -> C 순차 Inbound 파이프라인)
+    // 3. 바디 JSON 페이로드 가공 (A -> B -> C 순차 Inbound 파이프라인)
     let path = uri.path();
     let mut payload = None;
     if !body.is_empty() {
@@ -1671,7 +1720,7 @@ async fn handle_main_proxy(
         }
     }
 
-    // 3. 🩹 [EAFP / Retry] 1차 프록시 전달 시도
+    // 4. 🩹 [EAFP / Retry] 1차 프록시 전달 시도
     // (생성 슬롯 2개 제한 — Metal OOM 방지 + 토큰 usage 카운팅 tee)
     let state_for_usage = state.clone();
     let on_usage = move |tin: u64, tout: u64| {
@@ -1681,20 +1730,17 @@ async fn handle_main_proxy(
         });
     };
 
-    let first_try = match acquire_generation_permit(&state).await {
-        Ok(permit) => proxy::forward_request_with_usage(
-            &state.http_client,
-            method.clone(),
-            path,
-            state.config.port_main_internal,
-            headers.clone(),
-            payload.clone(),
-            permit,
-            on_usage,
-        )
-        .await,
-        Err(e) => Err(e),
-    };
+    let first_try = proxy::forward_request_with_usage(
+        &state.http_client,
+        method.clone(),
+        path,
+        state.config.port_main_internal,
+        headers.clone(),
+        payload.clone(),
+        permit,
+        on_usage,
+    )
+    .await;
 
     // 백엔드 다운(502 Connection Refused / Closed) 감지 시: 자동 재시작 후 1회 재시도
     match first_try {
@@ -1703,6 +1749,17 @@ async fn handle_main_proxy(
             warn!("🩹 [SelfHeal] Main backend connection failed — auto-restarting and retrying...");
             {
                 let _lock = state.swap_lock.lock().await;
+                // TRELLIS가 생성 중이면 죽이지 않고 503 (스왑 구간과 동일 정책).
+                // 그 외에는 TRELLIS/ComfyUI를 모두 내린 뒤 main을 올려 공존을 막는다.
+                if state.process_mgr.is_trellis_running().await
+                    && state.process_mgr.is_trellis_busy(&state.config.log_dir).await
+                {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "TRELLIS.2 is actively generating a 3D model. Wait for it to finish or stop it in the TRELLIS Web UI.".to_string(),
+                    ));
+                }
+                state.process_mgr.stop_trellis().await;
                 state.process_mgr.stop_comfy().await;
                 state
                     .process_mgr
@@ -1849,6 +1906,48 @@ mod http_tests {
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "online");
         assert_eq!(json["proxy"], "mlx-swapper-rust");
+    }
+
+    // -------------------------------------------------------------------------
+    // 상호배제: 생성 중 스왑 거부 (PR #23 리뷰 차단 1)
+    // -------------------------------------------------------------------------
+
+    fn control_post(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(HOST, "localhost:1234")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_trellis_start_rejected_while_generating() {
+        let (state, path) = state_with_temp_store();
+        // 생성 슬롯 하나를 점유해 "생성 중" 상태를 만든다.
+        let _permit = state.generation_sem.clone().acquire_owned().await.unwrap();
+        let app = create_main_router(state);
+        let resp = app.oneshot(control_post("/v1/trellis/start", "{}")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_comfy_run_rejected_while_generating() {
+        let (state, path) = state_with_temp_store();
+        let _permit = state.generation_sem.clone().acquire_owned().await.unwrap();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_post(
+                "/v1/comfy/run",
+                r#"{"action":"raw","workflow":{}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_file(&path);
     }
 
     // -------------------------------------------------------------------------
