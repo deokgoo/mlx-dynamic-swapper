@@ -262,11 +262,30 @@ impl Config {
         let mut toml_cfg = TomlConfig::default();
         for candidate in config_candidates.into_iter().flatten() {
             if candidate.exists() {
-                if let Ok(content) = std::fs::read_to_string(&candidate) {
-                    if let Ok(parsed) = toml::from_str::<TomlConfig>(&content) {
-                        info!("📄 Loaded configuration from {:?}", candidate);
-                        toml_cfg = parsed;
-                        break;
+                match std::fs::read_to_string(&candidate) {
+                    Ok(content) => match toml::from_str::<TomlConfig>(&content) {
+                        Ok(parsed) => {
+                            info!("📄 Loaded configuration from {:?}", candidate);
+                            toml_cfg = parsed;
+                            break;
+                        }
+                        Err(e) => {
+                            // 오타 하나로 전체 설정이 버려진다. 특히 [server]
+                            // api_key까지 사라지면 인증이 조용히 꺼지므로
+                            // 반드시 크게 경고한다 (fail-closed 전환은 별도 결정).
+                            warn!("********************************************************");
+                            warn!("* 🚨 WARNING: failed to parse config {:?}: {}", candidate, e);
+                            warn!("* 🚨 The ENTIRE config file is being IGNORED, including");
+                            warn!("* 🚨 [server] api_key — proxy auth may be DISABLED.");
+                            warn!("* 🚨 Fix the config file and restart the daemon.");
+                            warn!("********************************************************");
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                            "⚠️ Failed to read config {:?}: {} — ignoring it (api_key included)",
+                            candidate, e
+                        );
                     }
                 }
             }

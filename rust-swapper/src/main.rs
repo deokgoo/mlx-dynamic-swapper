@@ -848,9 +848,28 @@ struct SetIdleRequest {
 /// TOML/env 값으로 되돌아간다. 영구 설정은 [idle] 섹션 참조.
 async fn set_idle_state(
     State(state): State<AppState>,
-    Json(req): Json<SetIdleRequest>,
+    Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     use std::sync::atomic::Ordering::Relaxed;
+
+    // 모르는 필드를 조용히 무시하면 토글 UI가 적용된 줄로 오인한다.
+    // 지원 필드(enable, timeout_secs) 외에는 400으로 거부한다.
+    if let Some(obj) = body.as_object() {
+        for key in obj.keys() {
+            if key != "enable" && key != "timeout_secs" {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported field: {key} (supported: enable, timeout_secs)"),
+                ));
+            }
+        }
+    }
+    let req: SetIdleRequest = serde_json::from_value(body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid idle request: {e}"),
+        )
+    })?;
 
     if let Some(timeout) = req.timeout_secs {
         // 너무 짧은 값은 기동 중인 모델을 중간에 내릴 수 있다 (oMLX 기동 최대 60s)
@@ -881,6 +900,17 @@ async fn set_idle_state(
         "idle_secs": state.last_activity.lock().await.elapsed().as_secs(),
         "main_running": state.process_mgr.is_main_running().await,
     })))
+}
+
+/// 프록시 요청 완료 시 idle 기준점을 갱신하는 콜백을 만든다.
+/// 요청 시작 시각만 갱신하면 긴 생성이 끝난 직후 언로드될 수 있다.
+fn activity_touch_callback(state: &AppState) -> impl FnOnce() + Send + 'static {
+    let last_activity = state.last_activity.clone();
+    move || {
+        tokio::spawn(async move {
+            *last_activity.lock().await = std::time::Instant::now();
+        });
+    }
 }
 
 /// 토큰 통계 누적 (프록시에서 SSE 응답 파싱 시 호출)
@@ -1393,10 +1423,16 @@ async fn handle_trellis_start(
 
     let _lock = state.swap_lock.lock().await;
     if state.process_mgr.is_trellis_running().await {
+        // 요청한 preload가 아니라 실제 기동에 적용된 값을 보고한다.
+        let applied_preload = state
+            .process_mgr
+            .get_trellis_preload()
+            .await
+            .unwrap_or_else(|| state.config.trellis_preload.clone());
         return Ok(Json(json!({
             "status": "already_running",
             "url": url,
-            "preload": preload
+            "preload": applied_preload
         })));
     }
 
@@ -1751,6 +1787,7 @@ async fn handle_main_proxy(
         payload.clone(),
         permit,
         on_usage,
+        activity_touch_callback(&state),
     )
     .await;
 
@@ -1813,6 +1850,7 @@ async fn handle_main_proxy(
                     payload,
                     permit,
                     on_usage_retry,
+                    activity_touch_callback(&state),
                 )
                 .await,
                 Err(e) => Err(e),
@@ -1943,6 +1981,36 @@ mod http_tests {
         let app = create_main_router(state);
         let resp = app.oneshot(control_post("/v1/trellis/start", "{}")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_set_idle_rejects_unknown_field() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_post(
+                "/v1/system/idle",
+                r#"{"check_interval_secs":1}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_set_idle_accepts_known_fields() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_post(
+                "/v1/system/idle",
+                r#"{"enable":false,"timeout_secs":600}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         let _ = std::fs::remove_file(&path);
     }
 

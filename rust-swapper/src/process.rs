@@ -26,6 +26,9 @@ pub struct ManagedProcess {
     pub child: Child,
     pub pgid: i32,
     pub port: u16,
+    /// TRELLIS 기동 시 실제 적용된 preload 값 (main/comfy는 None).
+    /// already_running 응답이 요청값이 아닌 실제 적용값을 보고하기 위함이다.
+    pub preload: Option<String>,
 }
 
 #[derive(Clone)]
@@ -371,6 +374,7 @@ impl ProcessManager {
             child,
             pgid: pid, // setsid로 인해 pid가 pgid가 됩니다
             port,
+            preload: None,
         });
 
         drop(lock);
@@ -497,6 +501,7 @@ impl ProcessManager {
             child,
             pgid: pid,
             port,
+            preload: None,
         });
 
         drop(lock);
@@ -561,6 +566,9 @@ impl ProcessManager {
             .open(log_dir.join("trellis.error.log"))
             .map_err(|e| e.to_string())?;
 
+        // 이전 실행이 남긴 stale busy 파일이 새 세션을 busy로 오판하지 않게 지운다.
+        let _ = std::fs::remove_file(log_dir.join("trellis.busy"));
+
         let mut cmd = Command::new(trellis_bin);
         cmd.current_dir(work_dir)
             .arg("--port")
@@ -596,6 +604,7 @@ impl ProcessManager {
             child,
             pgid: pid,
             port,
+            preload: Some(preload_trimmed.to_string()),
         });
 
         drop(lock);
@@ -663,31 +672,41 @@ impl ProcessManager {
         reap_if_dead(&mut *self.trellis_proc.lock().await)
     }
 
-    /// TRELLIS.2가 현재 실제 3D 생성 작업을 수행 중인지(trellis.busy + 살아있는 PID) 확인한다.
+    /// TRELLIS.2가 현재 실제 3D 생성 작업을 수행 중인지 확인한다.
+    ///
+    /// busy 파일 계약 (TRELLIS 쪽 구현과 공유):
+    /// - 경로는 데몬이 `TRELLIS_BUSY_FILE` env로 전달한다 (기본 `<log_dir>/trellis.busy`).
+    /// - 생성 중일 때만 파일이 존재해야 하고, 내용은 생성 프로세스 PID를
+    ///   십진수 한 줄로 적는다. 생성이 끝나면 파일을 삭제한다.
+    /// - 데몬은 파일이 존재하면 내용 해석 가능 여부와 무관하게 busy로 간주한다
+    ///   (fail-safe). 형식이 어긋난 파일을 지우고 생성 중인 TRELLIS를 종료하는
+    ///   쪽이 훨씬 위험하기 때문이다. stale 파일은 TRELLIS 재기동 시 지워지고,
+    ///   TRELLIS가 실행 중이 아닐 때의 조회에서도 정리된다.
     pub async fn is_trellis_busy(&self, log_dir: &Path) -> bool {
         let busy_path = log_dir.join("trellis.busy");
-        let running_pid = {
+        let running = {
             let mut lock = self.trellis_proc.lock().await;
-            if reap_if_dead(&mut lock) {
-                lock.as_ref().and_then(|p| p.child.id())
-            } else {
-                None
-            }
+            reap_if_dead(&mut lock)
         };
-        let Some(live_pid) = running_pid else {
+        if !running {
             let _ = std::fs::remove_file(&busy_path);
             return false;
-        };
+        }
         match std::fs::read_to_string(&busy_path) {
-            Ok(content) => {
-                if content.trim().parse::<u32>().ok() == Some(live_pid) {
-                    true
-                } else {
-                    let _ = std::fs::remove_file(&busy_path);
-                    false
-                }
-            }
-            Err(_) => false,
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            // 읽을 수 없는 busy 파일도 busy로 간주한다 (fail-safe).
+            Err(_) => true,
+        }
+    }
+
+    /// 실행 중인 TRELLIS에 실제 적용된 preload 값.
+    pub async fn get_trellis_preload(&self) -> Option<String> {
+        let mut lock = self.trellis_proc.lock().await;
+        if reap_if_dead(&mut lock) {
+            lock.as_ref().and_then(|p| p.preload.clone())
+        } else {
+            None
         }
     }
 
@@ -769,6 +788,7 @@ mod tests {
             child,
             pgid: pid,
             port: 0,
+            preload: None,
         });
         // 자식 종료 대기
         for _ in 0..50 {
@@ -872,6 +892,51 @@ mod tests {
         assert!(pm.is_trellis_running().await);
         pm.stop_trellis().await;
         assert!(!pm.is_trellis_running().await);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_trellis_busy_file_is_fail_safe() {
+        let root = temp_dir("trellis-busy");
+        let pm = ProcessManager::new();
+        // 살아있는 가짜 TRELLIS 자식 (sleep). 실제 기동과 동일하게 setsid로
+        // 띄워야 stop_trellis의 killpg가 자식 그룹에만 닿는다.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        *pm.trellis_proc.lock().await = Some(ManagedProcess {
+            child,
+            pgid: pid,
+            port: 0,
+            preload: Some("512".to_string()),
+        });
+        assert_eq!(pm.get_trellis_preload().await.as_deref(), Some("512"));
+
+        // 파일 없음 → not busy
+        assert!(!pm.is_trellis_busy(&root).await);
+        // 정상 PID 내용 → busy
+        std::fs::write(root.join("trellis.busy"), format!("{pid}\n")).unwrap();
+        assert!(pm.is_trellis_busy(&root).await);
+        // 다른 PID(워커 프로세스일 수 있음) → busy로 간주
+        std::fs::write(root.join("trellis.busy"), "999999\n").unwrap();
+        assert!(pm.is_trellis_busy(&root).await);
+        // 해석 불가 내용 → 파일을 지우지 않고 busy로 간주 (fail-safe)
+        std::fs::write(root.join("trellis.busy"), "garbage").unwrap();
+        assert!(pm.is_trellis_busy(&root).await);
+        assert!(root.join("trellis.busy").exists(), "busy file must not be deleted");
+
+        pm.stop_trellis().await;
+        // 실행 중이 아니면 stale 파일을 정리하고 not busy
+        assert!(!pm.is_trellis_busy(&root).await);
+        assert!(!root.join("trellis.busy").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
