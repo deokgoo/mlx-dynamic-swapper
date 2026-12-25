@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::process::Command;
 use std::time::Duration;
 
-// Embed the tray icon (PNG) at compile time.
-const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/32x32.png");
+// Embed the tray icon (PNG) at compile time. 64px source stays crisp when
+// macOS scales it to the ~22pt menu bar height on Retina displays.
+const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-64.png");
 
 const DAEMON_BASE: &str = "http://127.0.0.1:1234";
 const POPUP_LABEL: &str = "popup";
@@ -151,9 +152,15 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let popup_for_tray = popup.clone();
     let _tray = TrayIconBuilder::new()
-        .icon(icon)
+        // Template image: macOS recolours the monochrome glyph to match the
+        // menu bar appearance (black on light, white on dark) automatically.
+        .icon_templated(icon)
         .tooltip("mlx-swapper")
         .menu(&menu)
+        // 좌클릭에서는 메뉴를 띄우지 않는다(기본값 true면 메뉴가 클릭을 가로채
+        // 대시보드 팝업이 영영 안 뜬다). 좌클릭 -> on_tray_icon_event -> 팝업,
+        // 우클릭 -> 메뉴(show_menu_on_right_click 기본 true).
+        .show_menu_on_left_click(false)
         .on_tray_icon_event(move |_tray, event| {
             if let TrayIconEvent::Click {
                 rect,
@@ -800,6 +807,21 @@ pub fn revoke_token(id: String) -> Result<(), String> {
         .map_err(|e| format!("daemon unreachable: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("revoke failed (HTTP {})", resp.status()));
+    }
+    Ok(())
+}
+
+/// Rename a token by id (display name only; the key itself is unchanged).
+#[tauri::command]
+pub fn rename_token(id: String, name: String) -> Result<(), String> {
+    let client = http_client();
+    let resp = client
+        .patch(format!("{DAEMON_BASE}/v1/system/tokens/{id}"))
+        .json(&serde_json::json!({ "name": name }))
+        .send()
+        .map_err(|e| format!("daemon unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("rename failed (HTTP {})", resp.status()));
     }
     Ok(())
 }

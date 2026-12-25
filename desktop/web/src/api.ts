@@ -36,10 +36,10 @@ export const PLUGIN_LABELS: Record<keyof PluginStates, string> = {
 };
 
 export const PLUGIN_DESCS: Record<keyof PluginStates, string> = {
-  tool_guard: "도구 호출 형식 자동 교정",
-  anti_loop: "반복 루프 감지 및 차단",
-  compaction: "컨텍스트 자동 압축",
-  thinking: "thinking 토큰 정규화",
+  tool_guard: "Auto-corrects tool call format",
+  anti_loop: "Detects and blocks repeated loops",
+  compaction: "Auto-compacts context",
+  thinking: "Normalizes thinking tokens",
 };
 
 export function getDashboard(): Promise<Dashboard> {
@@ -104,4 +104,8 @@ export function issueToken(name: string): Promise<[TokenMeta, string]> {
 
 export function revokeToken(id: string): Promise<void> {
   return invoke<void>("revoke_token", { id });
+}
+
+export function renameToken(id: string, name: string): Promise<void> {
+  return invoke<void>("rename_token", { id, name });
 }

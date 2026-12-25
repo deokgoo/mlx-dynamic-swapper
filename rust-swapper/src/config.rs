@@ -57,6 +57,10 @@ impl ApiKeyValue {
 pub struct ModelsSection {
     pub main_path: Option<String>,
     pub qwen4_path: Option<String>,
+    /// 요청 `model` 값 → 모델 디렉터리 경로. 요청이 이 별칭 중 하나면 해당 모델로 스왑한다.
+    /// 예: [models.aliases]  glimmer = "~/.mlx-models/Muse-Glimmer-1.5-30B-oQ4e"
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -113,6 +117,8 @@ pub struct Config {
     pub main_backend: String,
     pub model_main_path: PathBuf,
     pub model_qwen4_path: PathBuf,
+    /// 소문자 별칭 → 모델 경로 (요청 model 기반 라우팅)
+    pub model_aliases: Vec<(String, PathBuf)>,
 
     pub port_main_internal: u16,
 
@@ -233,6 +239,70 @@ fn env_u64(name: &str) -> Option<u64> {
     }
 }
 
+/// `[models.aliases]` 원본을 라우팅용 목록으로 정규화한다 (B2).
+/// - 키/값 앞뒤 공백 trim, 빈 키·빈 경로는 경고 후 제외
+/// - 대소문자만 다른 중복 키는 먼저 등록된 쪽만 유지하고 경고
+///   (조용히 첫 매치가 이기던 동작을 명시적으로 만든다)
+/// - 별칭 키가 다른 모델의 디렉터리 이름과 충돌하면 경고한다.
+///   라우팅에서는 명시적 별칭 키가 디렉터리 이름보다 우선한다.
+/// - 존재하지 않는 경로는 기동 시 크게 경고한다. 목록에는 남겨 두어
+///   요청 시 500으로 실패하게 하되(현재 모델 무손상), `/v1/models`
+///   광고에서는 제외된다. 기동 거부까지는 하지 않는다: 별칭 하나가
+///   깨져도 나머지 모델 서빙은 계속돼야 하기 때문이다.
+pub fn normalize_model_aliases(
+    aliases: &std::collections::BTreeMap<String, String>,
+    home: &Path,
+) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for (raw_key, raw_value) in aliases {
+        let key = raw_key.trim().to_lowercase();
+        let value = raw_value.trim();
+        if key.is_empty() {
+            warn!("⚠️ [models.aliases] empty alias key ignored (path: {raw_value:?})");
+            continue;
+        }
+        if value.is_empty() {
+            warn!("⚠️ [models.aliases] alias '{key}' has an empty path; ignoring it");
+            continue;
+        }
+        if out.iter().any(|(k, _)| *k == key) {
+            warn!(
+                "⚠️ [models.aliases] duplicate alias '{key}' (keys are case-insensitive); keeping the first registration"
+            );
+            continue;
+        }
+        let path = expand_tilde(value, home);
+        if !path.exists() {
+            warn!("********************************************************");
+            warn!("* 🚨 WARNING: [models.aliases] alias '{key}' points to a path that does not exist:");
+            warn!("* 🚨   {}", path.display());
+            warn!("* 🚨 It is excluded from /v1/models and requests for it will");
+            warn!("* 🚨 fail with 500 without unloading the current model.");
+            warn!("* 🚨 Fix [models.aliases] in config.toml and restart the daemon.");
+            warn!("********************************************************");
+        }
+        out.push((key, path));
+    }
+    // 별칭 키 ↔ 다른 모델 디렉터리 이름 충돌 / 디렉터리 이름 중복 경고
+    for (key, path) in &out {
+        for (other_key, other_path) in &out {
+            if key == other_key {
+                continue;
+            }
+            let other_dir = other_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_lowercase());
+            if other_dir.as_deref() == Some(key.as_str()) && path != other_path {
+                warn!(
+                    "⚠️ [models.aliases] alias '{key}' collides with the directory name of alias '{other_key}'; the explicit alias key wins when routing"
+                );
+            }
+        }
+    }
+    out
+}
+
 fn expand_tilde(path_str: &str, home: &Path) -> PathBuf {
     if path_str == "~" {
         home.to_path_buf()
@@ -328,6 +398,8 @@ impl Config {
             .map(PathBuf::from)
             .or_else(|| mdl.main_path.map(|p| expand_tilde(&p, &home_path)))
             .unwrap_or_else(|| model_qwen4_path.clone());
+
+        let model_aliases = normalize_model_aliases(&mdl.aliases, &home_path);
 
         // 3. Ports
         let port_main_internal = std::env::var("PORT_MAIN_INTERNAL")
@@ -493,6 +565,7 @@ impl Config {
             main_backend,
             model_main_path,
             model_qwen4_path,
+            model_aliases,
             port_main_internal,
             proxy_port_main,
             comfy_python_bin,
@@ -523,9 +596,11 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_api_keys, parse_idle_enable_env, validate_idle_check_interval_secs,
-        validate_idle_timeout_secs, TomlConfig,
+        normalize_model_aliases, parse_api_keys, parse_idle_enable_env,
+        validate_idle_check_interval_secs, validate_idle_timeout_secs, TomlConfig,
     };
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
 
     fn toml_api_keys(content: &str) -> Vec<String> {
         let parsed: TomlConfig = toml::from_str(content).expect("toml must parse");
@@ -620,6 +695,24 @@ mod tests {
         assert_eq!(validate_idle_check_interval_secs(3600, "test"), 3600);
         // 거대값이면 모니터가 영원히 자므로 상한으로 클램프
         assert_eq!(validate_idle_check_interval_secs(u64::MAX, "test"), 3600);
+    }
+
+    /// B2: 별칭 정규화 — 값 trim, 빈 경로 제외, 대소문자 중복 키는 첫 등록 유지.
+    #[test]
+    fn normalize_aliases_trims_and_dedupes() {
+        let mut raw = BTreeMap::new();
+        raw.insert("Glimmer".to_string(), "  /m/Glimmer  ".to_string());
+        raw.insert("glimmer".to_string(), "/m/Other".to_string());
+        raw.insert("empty".to_string(), "   ".to_string());
+        raw.insert("  qwen4 ".to_string(), "~/models/Qwen".to_string());
+        let out = normalize_model_aliases(&raw, Path::new("/home/test"));
+        assert_eq!(
+            out,
+            vec![
+                ("qwen4".to_string(), PathBuf::from("/home/test/models/Qwen")),
+                ("glimmer".to_string(), PathBuf::from("/m/Glimmer")),
+            ]
+        );
     }
 
     #[test]

@@ -4,6 +4,13 @@ mod tray;
 pub fn run() {
   tauri::Builder::default()
     .setup(|app| {
+      // Background-only app: no Dock icon, no Cmd+Tab entry. The popup window
+      // still shows and takes focus when the tray icon is clicked.
+      #[cfg(target_os = "macos")]
+      app
+        .handle()
+        .set_activation_policy(tauri::ActivationPolicy::Accessory)?;
+
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()
@@ -28,7 +35,8 @@ pub fn run() {
       tray::set_idle,
       tray::list_tokens,
       tray::issue_token,
-      tray::revoke_token
+      tray::revoke_token,
+      tray::rename_token
     ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");

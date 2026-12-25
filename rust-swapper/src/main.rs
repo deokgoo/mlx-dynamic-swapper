@@ -42,6 +42,9 @@ pub struct AppState {
     pub pipeline: Arc<pipeline::RequestPipeline>,
     /// [P1-1] 생성 슬롯: 동시 prefill 제한(Metal VRAM OOM 방지, 2026-11-24)
     pub generation_sem: Arc<Semaphore>,
+    /// 슬롯은 쥐었지만 swap_lock을 기다리는 요청 수. 모델 교체 시 "실제로 생성 중인"
+    /// 요청만 세기 위해 쓴다 (대기 요청끼리의 교착 방지).
+    pub swap_waiters: Arc<std::sync::atomic::AtomicUsize>,
     pub token_stats: Arc<Mutex<TokenStats>>,
     pub token_store: Arc<Mutex<tokens::TokenStore>>,
     /// blocker B: issue/revoke 전 과정(메모리 변경→저장→롤백) 직렬화 전용 락.
@@ -86,6 +89,25 @@ async fn acquire_generation_permit(
             StatusCode::TOO_MANY_REQUESTS,
             "main model busy: no free generation slot within 300s".to_string(),
         )),
+    }
+}
+
+/// 모델 교체 전에 다른 요청의 생성이 끝나길 기다린다. 호출자는 자신의 슬롯 1개를 쥔 채,
+/// swap_lock을 이미 잡고 `swap_waiters`에서 자신을 뺀 상태여야 한다.
+/// 생성 중 요청 수 = (사용 중 슬롯 - 자신 1 - swap_lock 대기 중 요청 수).
+async fn wait_for_inflight_generations(state: &AppState, max_wait: Duration) -> bool {
+    use std::sync::atomic::Ordering;
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let held = MAX_CONCURRENT_GENERATIONS.saturating_sub(state.generation_sem.available_permits());
+        let waiting = state.swap_waiters.load(Ordering::SeqCst);
+        if held.saturating_sub(1).saturating_sub(waiting) == 0 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -198,6 +220,169 @@ fn normalize_backend(_raw: &str) -> &'static str {
 
 /// 명시적 백엔드 감지 (현재 단일 oMLX 메인 엔진 체제이므로 항상 None 반환하여 현재 엔진 유지).
 fn detect_explicit_backend_from_model(_model: &str) -> Option<&'static str> {
+    None
+}
+
+/// 스왑 대상 경로가 실제로 존재하는지 검증한다 (B2).
+/// TRELLIS의 `validate_trellis_paths`와 같은 패턴: 메인 모델을 내리기 전에
+/// 호출해야 설정 오류(존재하지 않는 별칭 경로 등)로 멀쩡한 현재 모델을
+/// 죽이지 않는다. `target_desc`는 에러 메시지가 가리킬 대상 설명이다
+/// (예: "model alias 'bad' (check [models.aliases] in config.toml)").
+fn validate_model_target(
+    target_desc: &str,
+    requested_model_path: &std::path::Path,
+) -> Result<(), (StatusCode, String)> {
+    if requested_model_path.exists() {
+        return Ok(());
+    }
+    Err((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!(
+            "{target_desc} points to a path that does not exist: {}; current model left running",
+            requested_model_path.display()
+        ),
+    ))
+}
+
+/// 요청에 필요한 메인 모델을 보장한다(필요 시 스왑). 별도 태스크로 실행되므로
+/// 클라이언트가 중간에 연결을 끊어도 모델 교체가 중단되지 않는다.
+async fn ensure_main_model(
+    state: AppState,
+    requested_model_path: PathBuf,
+    target_desc: String,
+    backend: &'static str,
+    py_bin: PathBuf,
+    mtp_opt: Option<PathBuf>,
+) -> Result<(), (StatusCode, String)> {
+    // B2: 스왑이 필요한 경우에만, 그리고 swap_lock을 잡거나 TRELLIS/ComfyUI/
+    // 현재 메인 모델 중 무엇도 내리기 전에 대상 경로를 검증한다.
+    // 잘못된 별칭 요청이 건강한 현재 모델을 매번 내리는 스래싱 방지.
+    {
+        let active = state.last_active_model.lock().await;
+        let current_main = state.current_main_model.lock().await;
+        let current_backend = state.current_main_backend.lock().await;
+        let needs_swap = *active != "main"
+            || *current_main != requested_model_path
+            || *current_backend != backend;
+        if needs_swap {
+            validate_model_target(&target_desc, &requested_model_path)?;
+        }
+    }
+    state.swap_waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _lock = state.swap_lock.lock().await;
+    state.swap_waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if state.process_mgr.is_trellis_running().await {
+        if state.process_mgr.is_trellis_busy(&state.config.log_dir).await {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TRELLIS.2 is actively generating a 3D model. Wait for it to finish or stop it in the TRELLIS Web UI.".to_string(),
+            ));
+        }
+        info!("🔄 TRELLIS.2 is idle — auto-swapping back to Main LLM for incoming request...");
+        state.process_mgr.stop_trellis().await;
+    }
+    // 어떤 경로로든 ComfyUI가 남아 있으면 main 생성과 공존하므로 내린다.
+    state.process_mgr.stop_comfy().await;
+    let mut active = state.last_active_model.lock().await;
+    let mut current_main = state.current_main_model.lock().await;
+    let mut current_backend = state.current_main_backend.lock().await;
+
+    if *active != "main" || *current_main != requested_model_path || *current_backend != backend {
+        info!(
+            "🔄 Swapping Main Model to {:?} (backend={})...",
+            requested_model_path.file_name().unwrap_or_default(),
+            backend
+        );
+        if *current_main != requested_model_path || *current_backend != backend {
+            // 다른 요청이 응답을 생성 중이면 끝날 때까지 기다린다 (응답 도중 모델을 내리지 않는다).
+            if !wait_for_inflight_generations(&state, Duration::from_secs(300)).await {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "model swap deferred: another request is still generating (waited 300s)".to_string(),
+                ));
+            }
+            // 대기 중 경로가 사라졌을 수 있다. 내리기 직전 재검증(B2).
+            validate_model_target(&target_desc, &requested_model_path)?;
+            state.process_mgr.stop_main().await;
+        }
+        state
+            .process_mgr
+            .start_main(
+                &py_bin,
+                backend,
+                &requested_model_path,
+                mtp_opt.as_deref(),
+                state.config.port_main_internal,
+                &state.config.prefill_step_size,
+                &state.config.thinking_budget,
+                &state.config.log_dir,
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        *active = "main".to_string();
+        *current_main = requested_model_path.clone();
+        *current_backend = backend.to_string();
+        drop(active);
+        drop(current_main);
+        drop(current_backend);
+        record_swap(&state).await;
+    }
+    Ok(())
+}
+
+/// `/v1/models`가 항상 광고하는 기본 메인 모델 ID.
+/// 광고하는 ID는 그 ID로 요청했을 때 반드시 해당 모델로 라우팅돼야 한다(B1):
+/// 별칭 등록이 없어도 이 ID는 메인 모델 경로(`model_main_path`)로 resolve되고,
+/// 사용자가 이 ID를 별칭으로 직접 등록하면 그 등록이 우선한다.
+const DEFAULT_MAIN_MODEL_ID: &str = "qwen4-35b-a3b";
+
+/// `/v1/models`에 광고할 모델 ID 목록 (기본 ID + 별칭 키, 중복 제거).
+/// 광고 목록과 라우팅이 같은 기준을 쓰도록 한곳에서 도출한다.
+/// 경로가 존재하지 않는 별칭/기본 모델은 광고하지 않는다(B2) — 광고된
+/// ID로 요청하면 반드시 그 모델로 스왑될 수 있어야 하기 때문이다.
+fn advertised_model_ids(config: &Config) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_if_routable = |id: &str| {
+        if ids.iter().any(|existing| existing == id) {
+            return;
+        }
+        if let Some(path) = resolve_model_alias(config, id) {
+            if path.exists() {
+                ids.push(id.to_string());
+            }
+        }
+    };
+    push_if_routable(DEFAULT_MAIN_MODEL_ID);
+    for (k, _) in &config.model_aliases {
+        push_if_routable(k);
+    }
+    ids
+}
+
+/// 요청 `model` 값을 [models.aliases]에서 찾아 모델 경로를 반환한다.
+/// 별칭 키 또는 모델 디렉터리 이름과 대소문자 무시로 일치해야 한다.
+/// 광고되는 기본 ID는 별칭이 없어도 메인 모델 경로로 라우팅한다(B1) —
+/// 그러지 않으면 현재 로드된 다른 모델이 조용히 서빙된다.
+fn resolve_model_alias(config: &Config, requested: &str) -> Option<PathBuf> {
+    let want = requested.trim().to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    // 명시적 별칭 키가 디렉터리 이름보다 우선한다(B2 충돌 규칙).
+    if let Some((_, p)) = config.model_aliases.iter().find(|(k, _)| *k == want) {
+        return Some(p.clone());
+    }
+    if let Some((_, p)) = config.model_aliases.iter().find(|(_, p)| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_lowercase() == want)
+            .unwrap_or(false)
+    }) {
+        return Some(p.clone());
+    }
+    if want == DEFAULT_MAIN_MODEL_ID {
+        return Some(config.model_main_path.clone());
+    }
     None
 }
 
@@ -513,6 +698,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         current_main_backend: Arc::new(Mutex::new(initial_backend.clone())),
         pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
         generation_sem: Arc::new(Semaphore::const_new(MAX_CONCURRENT_GENERATIONS)),
+        swap_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         token_stats: Arc::new(Mutex::new(TokenStats::default())),
         token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
         token_write_lock: Arc::new(Mutex::new(())),
@@ -631,7 +817,7 @@ pub fn create_main_router(state: AppState) -> Router {
             "/v1/system/tokens",
             get(list_tokens).post(issue_token),
         )
-        .route("/v1/system/tokens/:id", delete(revoke_token))
+        .route("/v1/system/tokens/:id", delete(revoke_token).patch(rename_token))
         .route("/v1/comfy/run", post(handle_comfy_run))
         .route("/v1/trellis/start", post(handle_trellis_start))
         .route("/v1/trellis/stop", post(handle_trellis_stop))
@@ -1036,6 +1222,13 @@ async fn issue_token(
         .name
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("key-{}", std::process::id()));
+    if let Err(e) = tokens::validate_token_name(name.trim()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": e })),
+        )
+            .into_response();
+    }
 
     // 1) 락 안에서 메모리 변경 + 스냅샷/경로 확보
     let (result, snapshot, prev, path) = {
@@ -1131,6 +1324,76 @@ async fn revoke_token(
     Json(json!({ "status": "success", "revoked": id })).into_response()
 }
 
+#[derive(Deserialize)]
+struct RenameTokenRequest {
+    name: String,
+}
+
+/// [Rename Token] id로 토큰 이름 변경 — 키(해시)는 그대로, 표시 이름만 바뀐다.
+/// issue_token/revoke_token과 동일한 직렬화/저장/롤백 정책 (blocker B).
+async fn rename_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameTokenRequest>,
+) -> axum::response::Response {
+    let name = req.name.trim();
+    if let Err(e) = tokens::validate_token_name(name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": e })),
+        )
+            .into_response();
+    }
+
+    // blocker B: 변경 전 과정을 직렬화 (token_store 락과 분리된 전용 락)
+    let _write_guard = state.token_write_lock.lock().await;
+
+    let (found, snapshot, prev, path) = {
+        let mut store = state.token_store.lock().await;
+        let prev = store.snapshot();
+        let path = store.path().to_path_buf();
+        match store.rename(&id, name) {
+            Ok(found) => (Ok(found), store.snapshot(), prev, path),
+            Err(e) => (Err(e), prev.clone(), prev, path),
+        }
+    }; // 락 해제
+
+    let found = match found {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": e })),
+            )
+                .into_response()
+        }
+    };
+
+    if !found {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "message": format!("token not found: {id}") })),
+        )
+            .into_response();
+    }
+
+    if let Err(e) = tokens::save_to(&path, &snapshot) {
+        let mut store = state.token_store.lock().await;
+        store.restore(prev);
+        drop(store);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "status": "error",
+                "message": format!("failed to persist rename (in-memory change rolled back): {e}")
+            })),
+        )
+            .into_response();
+    }
+
+    Json(json!({ "status": "success", "renamed": id })).into_response()
+}
+
 /// 스왑 카운트 증가
 async fn record_swap(state: &AppState) {
     let mut stats = state.token_stats.lock().await;
@@ -1144,6 +1407,13 @@ async fn switch_main_engine_internal(
     target_backend: &'static str,
 ) -> Result<(String, &'static str), String> {
     let (py_bin, backend, draft_opt) = resolve_main_runtime(&state.config, target_backend, &target_path);
+
+    // B2와 같은 패턴: 대상 경로가 없으면 아무것도 내리지 않고 실패한다.
+    validate_model_target(
+        "main model (check [models] qwen4_path/main_path in config.toml)",
+        &target_path,
+    )
+    .map_err(|(_, e)| e)?;
 
     let _lock = state.swap_lock.lock().await;
     let mut active = state.last_active_model.lock().await;
@@ -1298,16 +1568,21 @@ async fn props_check() -> impl IntoResponse {
 async fn models_main(State(_state): State<AppState>) -> impl IntoResponse {
     let ctx_len = 65536;
     // blocker 3: 공개 엔드포인트 — 고정 모델 ID만 노출 (전체 파일 경로 없음).
-    let data = vec![
-        json!({
-            "id": "qwen4-35b-a3b",
-            "object": "model",
-            "owned_by": "omlx",
-            "context_length": ctx_len,
-            "max_context_length": ctx_len,
-            "max_tokens": 32768
-        }),
-    ];
+    // 광고 목록은 라우팅(resolve_model_alias)과 같은 기준에서 도출한다(B1).
+    let ids = advertised_model_ids(&_state.config);
+    let data: Vec<Value> = ids
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "omlx",
+                "context_length": ctx_len,
+                "max_context_length": ctx_len,
+                "max_tokens": 32768
+            })
+        })
+        .collect();
 
     Json(json!({
         "object": "list",
@@ -1693,7 +1968,41 @@ async fn handle_main_proxy(
     } else {
         None
     };
-    let requested_model_path = state.current_main_model.lock().await.clone();
+    // 요청 model이 [models.aliases]에 등록돼 있으면 그 모델로 라우팅한다(필요 시 스왑).
+    // 등록되지 않은 값/빈 값은 기존대로 현재 메인 모델을 사용한다.
+    let requested_model = if !body.is_empty() {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+    } else {
+        None
+    };
+    let alias_path = requested_model
+        .as_deref()
+        .and_then(|m| resolve_model_alias(&state.config, m));
+    // B2: 스왑 전 검증 실패 시 에러가 실제 원인(별칭 vs main_path)을 가리키게 한다.
+    let target_desc = match (&requested_model, &alias_path) {
+        (Some(m), Some(_)) => {
+            let want = m.trim().to_lowercase();
+            let is_alias = state.config.model_aliases.iter().any(|(k, p)| {
+                *k == want
+                    || p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_lowercase() == want)
+                        .unwrap_or(false)
+            });
+            if is_alias {
+                format!("model alias '{m}' (check [models.aliases] in config.toml)")
+            } else {
+                "main model (check [models] main_path in config.toml)".to_string()
+            }
+        }
+        _ => "main model (check [models] main_path in config.toml)".to_string(),
+    };
+    let requested_model_path = match alias_path {
+        Some(p) => p,
+        None => state.current_main_model.lock().await.clone(),
+    };
 
     let requested_backend = match explicit_backend {
         Some(be) => be.to_string(),
@@ -1708,57 +2017,37 @@ async fn handle_main_proxy(
     //    잡는 짧은 창에서 메인 모델이 내려가는 경합을 없앤다.
     let permit = acquire_generation_permit(&state).await?;
 
-    // 2. 필요한 경우 Main 모델로 스왑 복귀 또는 엔진(dspark ↔ vlm) 전환
-    {
-        let _lock = state.swap_lock.lock().await;
-        if state.process_mgr.is_trellis_running().await {
-            if state.process_mgr.is_trellis_busy(&state.config.log_dir).await {
+    // 2. 필요한 경우 Main 모델로 스왑 복귀 또는 엔진(dspark ↔ vlm) 전환.
+    //    스왑은 요청 future와 분리된 태스크에서 수행한다(클라이언트 타임아웃/연결 끊김이
+    //    모델 로드를 중간에 취소하고 재시도를 반복하는 것을 막는다). 슬롯은 태스크가 끝날 때까지 쥔다.
+    let permit = {
+        let task_state = state.clone();
+        let task_path = requested_model_path.clone();
+        let task_py = py_bin.to_path_buf();
+        let task_mtp = mtp_opt.map(|p| p.to_path_buf());
+        let handle = tokio::spawn(async move {
+            let r = ensure_main_model(
+                task_state,
+                task_path,
+                target_desc,
+                backend,
+                task_py,
+                task_mtp,
+            )
+            .await;
+            (permit, r)
+        });
+        match handle.await {
+            Ok((permit, Ok(()))) => permit,
+            Ok((_, Err(e))) => return Err(e),
+            Err(e) => {
                 return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "TRELLIS.2 is actively generating a 3D model. Wait for it to finish or stop it in the TRELLIS Web UI.".to_string(),
-                ));
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("model swap task failed: {e}"),
+                ))
             }
-            info!("🔄 TRELLIS.2 is idle — auto-swapping back to Main LLM for incoming request...");
-            state.process_mgr.stop_trellis().await;
         }
-        // 어떤 경로로든 ComfyUI가 남아 있으면 main 생성과 공존하므로 내린다.
-        state.process_mgr.stop_comfy().await;
-        let mut active = state.last_active_model.lock().await;
-        let mut current_main = state.current_main_model.lock().await;
-        let mut current_backend = state.current_main_backend.lock().await;
-
-        if *active != "main" || *current_main != requested_model_path || *current_backend != backend {
-            info!(
-                "🔄 Swapping Main Model to {:?} (backend={})...",
-                requested_model_path.file_name().unwrap_or_default(),
-                backend
-            );
-            if *current_main != requested_model_path || *current_backend != backend {
-                state.process_mgr.stop_main().await;
-            }
-            state
-                .process_mgr
-                .start_main(
-                    py_bin,
-                    backend,
-                    &requested_model_path,
-                    mtp_opt,
-                    state.config.port_main_internal,
-                    &state.config.prefill_step_size,
-                    &state.config.thinking_budget,
-                    &state.config.log_dir,
-                )
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            *active = "main".to_string();
-            *current_main = requested_model_path.clone();
-            *current_backend = backend.to_string();
-            drop(active);
-            drop(current_main);
-            drop(current_backend);
-            record_swap(&state).await;
-        }
-    }
+    };
 
     // 3. 바디 JSON 페이로드 가공 (A -> B -> C 순차 Inbound 파이프라인)
     let path = uri.path();
@@ -1893,6 +2182,7 @@ mod http_tests {
             current_main_backend: Arc::new(Mutex::new(init_backend)),
             pipeline: Arc::new(pipeline::RequestPipeline::build_default()),
             generation_sem: Arc::new(Semaphore::const_new(MAX_CONCURRENT_GENERATIONS)),
+            swap_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_stats: Arc::new(Mutex::new(TokenStats::default())),
             token_store: Arc::new(Mutex::new(tokens::TokenStore::new())),
             token_write_lock: Arc::new(Mutex::new(())),
@@ -1976,6 +2266,17 @@ mod http_tests {
     fn control_post(uri: &str, body: &str) -> Request<Body> {
         Request::builder()
             .method("POST")
+            .uri(uri)
+            .header(HOST, "localhost:1234")
+            .header(CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn control_patch(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("PATCH")
             .uri(uri)
             .header(HOST, "localhost:1234")
             .header(CONTENT_TYPE, "application/json")
@@ -2201,6 +2502,151 @@ mod http_tests {
         assert_eq!(v["status"], "success");
         assert!(v["token"].as_str().unwrap().starts_with("sk-mlx-"));
         assert!(v["meta"].get("key_hash").is_none(), "key_hash must not leak");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_rename_token_persists_and_keeps_key() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state.clone());
+
+        // 1) 키 발급 → id 확보
+        let resp = app
+            .clone()
+            .oneshot(control_post("/v1/system/tokens", r#"{"name":"before"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v["meta"]["id"].as_str().unwrap().to_string();
+        let plain = v["token"].as_str().unwrap().to_string();
+
+        // 2) 이름 변경 → 200
+        let resp = app
+            .clone()
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                r#"{"name":"after"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3) 목록에 새 이름 반영
+        let resp = app
+            .clone()
+            .oneshot(control_request(
+                "/v1/system/tokens",
+                "127.0.0.1:54321",
+                "localhost:1234",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let arr = v["tokens"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "after");
+
+        // 4) 디스크 영속화 확인 — 파일 재로드 후에도 새 이름 + 키 검증 통과
+        let store = tokens::TokenStore::open(path.clone());
+        assert!(!store.load_failed());
+        assert_eq!(store.list().unwrap()[0].name, "after");
+        let mut store2 = tokens::TokenStore::open(path.clone());
+        assert!(store2.verify(&plain).unwrap().is_some(), "rename must not break the key");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_rename_token_not_found() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let resp = app
+            .oneshot(control_patch(
+                "/v1/system/tokens/tok_nonexistent",
+                r#"{"name":"x"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_rename_token_empty_name_rejected() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        // 먼저 키를 발급해 실제 id로 테스트한다.
+        let resp = app
+            .clone()
+            .oneshot(control_post("/v1/system/tokens", r#"{"name":"tmp"}"#))
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v["meta"]["id"].as_str().unwrap().to_string();
+
+        // 빈 이름(공백 포함) → 400
+        let resp = app
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                r#"{"name":"   "}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 토큰 이름 상한(128자): 발급/rename 모두 초과 시 400, 경계값은 허용.
+    #[tokio::test]
+    async fn test_token_name_length_cap() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let too_long = "a".repeat(tokens::MAX_TOKEN_NAME_LEN + 1);
+
+        let resp = app
+            .clone()
+            .oneshot(control_post(
+                "/v1/system/tokens",
+                &json!({ "name": too_long }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "overlong issue name");
+
+        let resp = app
+            .clone()
+            .oneshot(control_post("/v1/system/tokens", r#"{"name":"tmp"}"#))
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v["meta"]["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                &json!({ "name": too_long }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "overlong rename");
+
+        let at_cap = "b".repeat(tokens::MAX_TOKEN_NAME_LEN);
+        let resp = app
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                &json!({ "name": at_cap }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "name at cap must be allowed");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2483,6 +2929,135 @@ mod http_tests {
         assert!(!constant_time_eq("config-secret", "config-secreT"));
         assert!(!constant_time_eq("short", "a-much-longer-key"));
         assert!(!constant_time_eq("", "x"));
+    }
+
+    /// 모델 별칭: 별칭 키/디렉터리 이름(대소문자 무시)은 해당 경로로, 미등록·빈 값은 None.
+    #[test]
+    fn test_resolve_model_alias() {
+        let mut conf = Config::from_env();
+        conf.model_aliases = vec![
+            ("glimmer".to_string(), PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e")),
+            ("qwen4-35b-a3b-oq3h".to_string(), PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp")),
+        ];
+        assert_eq!(
+            resolve_model_alias(&conf, "Glimmer"),
+            Some(PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e"))
+        );
+        assert_eq!(
+            resolve_model_alias(&conf, "muse-glimmer-1.5-30b-oq4e"),
+            Some(PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e"))
+        );
+        assert_eq!(
+            resolve_model_alias(&conf, " qwen4-35b-a3b-oq3h "),
+            Some(PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp"))
+        );
+        assert_eq!(resolve_model_alias(&conf, "gpt-4"), None);
+        assert_eq!(resolve_model_alias(&conf, ""), None);
+    }
+
+    /// B1: /v1/models가 광고하는 기본 ID(qwen4-35b-a3b)는 예시 설정
+    /// (qwen4/glimmer 별칭만 등록)에서도 메인 모델 경로로 라우팅돼야 한다.
+    /// 현재 모델이 glimmer일 때 조용히 glimmer로 서빙되면 안 된다.
+    #[test]
+    fn test_advertised_default_model_id_resolves_to_main_path() {
+        let root = std::env::temp_dir().join(format!(
+            "mlx-alias-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let qwen = root.join("Qwen4-35B-A3B-oQ4e-mtp");
+        let glimmer = root.join("Muse-Glimmer-1.5-30B-oQ4e");
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::create_dir_all(&glimmer).unwrap();
+
+        let mut conf = Config::from_env();
+        conf.model_main_path = qwen.clone();
+        conf.model_aliases = vec![
+            ("qwen4".to_string(), qwen.clone()),
+            ("glimmer".to_string(), glimmer.clone()),
+        ];
+        assert_eq!(
+            resolve_model_alias(&conf, "qwen4-35b-a3b"),
+            Some(qwen.clone())
+        );
+        // 광고 목록의 모든 id는 resolve 가능해야 한다 (광고-라우팅 계약).
+        let advertised = advertised_model_ids(&conf);
+        assert!(advertised.contains(&"qwen4-35b-a3b".to_string()));
+        for id in &advertised {
+            assert!(
+                resolve_model_alias(&conf, id).is_some(),
+                "advertised id {id} must resolve"
+            );
+        }
+        // 사용자가 기본 ID를 별칭으로 직접 등록한 경우 그 등록이 우선한다.
+        let qwen_oq3h = root.join("Qwen4-35B-A3B-oQ3h-mtp");
+        std::fs::create_dir_all(&qwen_oq3h).unwrap();
+        conf.model_aliases
+            .push(("qwen4-35b-a3b".to_string(), qwen_oq3h.clone()));
+        assert_eq!(
+            resolve_model_alias(&conf, "qwen4-35b-a3b"),
+            Some(qwen_oq3h)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// B2: 존재하지 않는 별칭 경로는 /v1/models에 광고되지 않고,
+    /// 별칭 키가 다른 모델 디렉터리 이름과 충돌하면 명시적 키가 이긴다.
+    #[test]
+    fn test_bad_alias_not_advertised_and_key_wins_collision() {
+        let mut conf = Config::from_env();
+        conf.model_main_path = PathBuf::from("/nonexistent-main/Qwen");
+        conf.model_aliases = vec![
+            ("bad".to_string(), PathBuf::from("/nonexistent/DoesNotExist")),
+            // 키 "glimmer"가 아래 디렉터리 이름 "glimmer"와 충돌
+            ("glimmer".to_string(), PathBuf::from("/m/GlimmerReal")),
+            ("other".to_string(), PathBuf::from("/m/glimmer")),
+        ];
+        let advertised = advertised_model_ids(&conf);
+        assert!(
+            !advertised.contains(&"bad".to_string()),
+            "nonexistent alias must not be advertised: {advertised:?}"
+        );
+        assert_eq!(
+            resolve_model_alias(&conf, "glimmer"),
+            Some(PathBuf::from("/m/GlimmerReal")),
+            "explicit alias key must win over directory-name match"
+        );
+    }
+
+    /// B2: 존재하지 않는 별칭 경로로 스왑을 시도하면 500으로 실패하되
+    /// 현재 모델 상태(active/current)는 건드리지 않는다.
+    #[tokio::test]
+    async fn test_ensure_main_model_bad_alias_leaves_current_model() {
+        let mut state = setup_test_app();
+        state.config.api_keys = Vec::new();
+        let current = PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e");
+        *state.current_main_model.lock().await = current.clone();
+        *state.last_active_model.lock().await = "main".to_string();
+
+        let err = ensure_main_model(
+            state.clone(),
+            PathBuf::from("/nonexistent/DoesNotExist"),
+            "model alias 'bad' (check [models.aliases] in config.toml)".to_string(),
+            "omlx",
+            PathBuf::from("/nonexistent/omlx"),
+            None,
+        )
+        .await
+        .expect_err("bad alias path must fail before swapping");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.1.contains("model alias 'bad'"), "error must point at the alias: {}", err.1);
+        assert!(err.1.contains("[models.aliases]"), "{}", err.1);
+        // 현재 모델 무손상 + swap_waiters 누수 없음
+        assert_eq!(*state.current_main_model.lock().await, current);
+        assert_eq!(*state.last_active_model.lock().await, "main");
+        assert_eq!(
+            state.swap_waiters.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     /// 차단 1: config.api_key가 설정돼 있으면 발급 토큰이 0개여도

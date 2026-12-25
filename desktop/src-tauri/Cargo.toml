@@ -29,5 +29,16 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+
 tauri-plugin-log = "2"
 reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# custom-protocol makes the app serve the embedded frontendDist instead of
+# devUrl. There is no Tauri CLI in this repo (the tray is built with plain
+# `cargo build --release`), so it must stay on by default or the built tray
+# would try to load http://localhost:5173. Keeping it as a default feature
+# (the standard Tauri template shape) lets `cargo tauri dev` turn it off
+# and use devUrl if the CLI is ever adopted.
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
