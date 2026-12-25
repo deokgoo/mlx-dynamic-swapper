@@ -292,14 +292,34 @@ async fn ensure_main_model(
     Ok(())
 }
 
+/// `/v1/models`가 항상 광고하는 기본 메인 모델 ID.
+/// 광고하는 ID는 그 ID로 요청했을 때 반드시 해당 모델로 라우팅돼야 한다(B1):
+/// 별칭 등록이 없어도 이 ID는 메인 모델 경로(`model_main_path`)로 resolve되고,
+/// 사용자가 이 ID를 별칭으로 직접 등록하면 그 등록이 우선한다.
+const DEFAULT_MAIN_MODEL_ID: &str = "qwen4-35b-a3b";
+
+/// `/v1/models`에 광고할 모델 ID 목록 (기본 ID + 별칭 키, 중복 제거).
+/// 광고 목록과 라우팅이 같은 기준을 쓰도록 한곳에서 도출한다.
+fn advertised_model_ids(config: &Config) -> Vec<String> {
+    let mut ids: Vec<String> = vec![DEFAULT_MAIN_MODEL_ID.to_string()];
+    for (k, _) in &config.model_aliases {
+        if !ids.contains(k) {
+            ids.push(k.clone());
+        }
+    }
+    ids
+}
+
 /// 요청 `model` 값을 [models.aliases]에서 찾아 모델 경로를 반환한다.
 /// 별칭 키 또는 모델 디렉터리 이름과 대소문자 무시로 일치해야 한다.
+/// 광고되는 기본 ID는 별칭이 없어도 메인 모델 경로로 라우팅한다(B1) —
+/// 그러지 않으면 현재 로드된 다른 모델이 조용히 서빙된다.
 fn resolve_model_alias(config: &Config, requested: &str) -> Option<PathBuf> {
     let want = requested.trim().to_lowercase();
     if want.is_empty() {
         return None;
     }
-    config
+    let alias_match = config
         .model_aliases
         .iter()
         .find(|(k, p)| {
@@ -309,7 +329,14 @@ fn resolve_model_alias(config: &Config, requested: &str) -> Option<PathBuf> {
                     .map(|n| n.to_lowercase() == want)
                     .unwrap_or(false)
         })
-        .map(|(_, p)| p.clone())
+        .map(|(_, p)| p.clone());
+    if alias_match.is_some() {
+        return alias_match;
+    }
+    if want == DEFAULT_MAIN_MODEL_ID {
+        return Some(config.model_main_path.clone());
+    }
+    None
 }
 
 /// 메인 백엔드 실행 바이너리(oMLX)를 반환합니다.
@@ -1480,12 +1507,8 @@ async fn props_check() -> impl IntoResponse {
 async fn models_main(State(_state): State<AppState>) -> impl IntoResponse {
     let ctx_len = 65536;
     // blocker 3: 공개 엔드포인트 — 고정 모델 ID만 노출 (전체 파일 경로 없음).
-    let mut ids: Vec<String> = vec!["qwen4-35b-a3b".to_string()];
-    for (k, _) in &_state.config.model_aliases {
-        if !ids.contains(k) {
-            ids.push(k.clone());
-        }
-    }
+    // 광고 목록은 라우팅(resolve_model_alias)과 같은 기준에서 도출한다(B1).
+    let ids = advertised_model_ids(&_state.config);
     let data: Vec<Value> = ids
         .into_iter()
         .map(|id| {
@@ -2792,6 +2815,39 @@ mod http_tests {
         );
         assert_eq!(resolve_model_alias(&conf, "gpt-4"), None);
         assert_eq!(resolve_model_alias(&conf, ""), None);
+    }
+
+    /// B1: /v1/models가 광고하는 기본 ID(qwen4-35b-a3b)는 예시 설정
+    /// (qwen4/glimmer 별칭만 등록)에서도 메인 모델 경로로 라우팅돼야 한다.
+    /// 현재 모델이 glimmer일 때 조용히 glimmer로 서빙되면 안 된다.
+    #[test]
+    fn test_advertised_default_model_id_resolves_to_main_path() {
+        let mut conf = Config::from_env();
+        conf.model_main_path = PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp");
+        conf.model_aliases = vec![
+            ("qwen4".to_string(), PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp")),
+            ("glimmer".to_string(), PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e")),
+        ];
+        assert_eq!(
+            resolve_model_alias(&conf, "qwen4-35b-a3b"),
+            Some(PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp"))
+        );
+        // 광고 목록의 모든 id는 resolve 가능해야 한다 (광고-라우팅 계약).
+        for id in advertised_model_ids(&conf) {
+            assert!(
+                resolve_model_alias(&conf, &id).is_some(),
+                "advertised id {id} must resolve"
+            );
+        }
+        // 사용자가 기본 ID를 별칭으로 직접 등록한 경우 그 등록이 우선한다.
+        conf.model_aliases.push((
+            "qwen4-35b-a3b".to_string(),
+            PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp"),
+        ));
+        assert_eq!(
+            resolve_model_alias(&conf, "qwen4-35b-a3b"),
+            Some(PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp"))
+        );
     }
 
     /// 차단 1: config.api_key가 설정돼 있으면 발급 토큰이 0개여도
