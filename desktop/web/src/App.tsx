@@ -163,15 +163,24 @@ export default function App() {
     refreshTokens();
   }, [tokensOpen, refreshTokens]);
 
-  // Escape closes the modal.
+  // Escape closes the modal — except while renaming (Escape only cancels
+  // the rename input) or while a freshly issued key is on screen (it is
+  // shown once; an accidental Escape must not lose it).
   useEffect(() => {
     if (!tokensOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTokensOpen(false);
+      if (e.key !== "Escape") return;
+      if (renamingId) {
+        setRenamingId(null);
+        setRenameValue("");
+        return;
+      }
+      if (issuedKey) return;
+      setTokensOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tokensOpen]);
+  }, [tokensOpen, renamingId, issuedKey]);
 
   const handleIssue = async () => {
     if (tokenBusy) return;
@@ -408,7 +417,14 @@ export default function App() {
       </footer>
 
       {tokensOpen && (
-        <div className="modal-overlay" onClick={() => setTokensOpen(false)}>
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            // A freshly issued key is shown once — an accidental overlay
+            // click must not close the modal and lose it.
+            if (!issuedKey) setTokensOpen(false);
+          }}
+        >
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <span className="modal-title">API Keys</span>
@@ -421,6 +437,7 @@ export default function App() {
               </button>
             </div>
             <div className="modal-body">
+              {error && <div className="error">{error}</div>}
               {issuedKey && (
                 <div className="issued-key">
                   <div className="issued-key-label">
@@ -447,9 +464,13 @@ export default function App() {
                           autoFocus
                           value={renameValue}
                           onChange={(e) => setRenameValue(e.target.value)}
+                          maxLength={128}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") handleRename(t.id);
-                            if (e.key === "Escape") cancelRename();
+                            if (e.key === "Escape") {
+                              e.stopPropagation();
+                              cancelRename();
+                            }
                           }}
                         />
                         <button
@@ -495,6 +516,7 @@ export default function App() {
               <div className="token-issue-row">
                 <input
                   className="token-input"
+                  maxLength={128}
                   placeholder="Key name (e.g. claude-code)"
                   value={newKeyName}
                   onChange={(e) => setNewKeyName(e.target.value)}
