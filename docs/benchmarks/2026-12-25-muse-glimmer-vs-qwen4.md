@@ -57,7 +57,7 @@
 - `~/.mlx-server/config.toml`: 기본 모델 `main_path`는 Qwen4, `[models.aliases]`에 `qwen4`, `qwen4-35b-a3b`, `qwen4-35b-a3b-oq3h` → Qwen4, `glimmer`, `muse-glimmer` → Glimmer를 등록했다. 모델 디렉터리 이름(대소문자 무시)도 매칭된다.
 - 요청 `model`이 별칭이면 해당 모델을 로드(필요 시 전환)하고, 등록되지 않은 값이면 현재 로드된 모델을 그대로 쓴다.
 - `/v1/models`가 등록된 별칭을 모두 보여준다.
-- 오픈코드(`~/.config/opencode/opencode.json`)의 `mlx` provider에 `glimmer` 모델 항목을 추가했다. 사용: `mlx/glimmer`. 기본 `mlx/qwen4-35b-a3b-oq3h`는 그대로 Qwen4로 간다.
+- 오픈코드 설정의 `mlx` provider에 `glimmer` 모델 항목을 추가했다. 사용: `mlx/glimmer`. 기본 `mlx/qwen4-35b-a3b-oq3h`는 그대로 Qwen4로 간다.
 - oMLX 모델별 설정(DFlash block 8, 드래프터 양자화 off, temp 1.0 / top_p 0.95 / top_k 64, reasoning_effort high)은 `~/.mlx-server/omlx/model_settings.json`에 있다.
 
 ### 동작 방식과 제약
@@ -65,16 +65,15 @@
 - **다른 요청이 응답을 생성 중이면 끝날 때까지 기다린 뒤 전환한다**(최대 300초, 초과 시 503). 응답을 도중에 끊지 않는다.
 - 전환은 요청과 분리된 태스크에서 수행되어, 클라이언트가 타임아웃으로 끊어도 로드가 계속된다.
 - 두 모델을 번갈아 요청하는 클라이언트가 동시에 있으면 요청마다 전환이 일어나 매우 느려진다. 한 시점에는 한 모델만 쓰는 것을 권장한다.
-- 검증: Qwen4가 1,024토큰 스트리밍 중일 때 Glimmer 요청을 보내면 Qwen4 응답이 끝까지 오고, 이후 Glimmer가 응답했다. 단위 테스트 109개 통과.
+- 검증: Qwen4가 1,024토큰 스트리밍 중일 때 Glimmer 요청을 보내면 Qwen4 응답이 끝까지 오고, 이후 Glimmer가 응답했다. 단위 테스트 통과.
 
-### 변경된 소스 (rust-swapper, 아직 커밋하지 않음)
-- `src/config.rs`: `[models.aliases]` 파싱
+### 변경된 소스 (rust-swapper)
+- `src/config.rs`: `[models.aliases]` 파싱·정규화
 - `src/main.rs`: `resolve_model_alias`, `ensure_main_model`(분리 실행), `wait_for_inflight_generations`, `/v1/models` 확장, 단위 테스트
 - `src/proxy.rs`: 응답의 연결 단위 헤더(`transfer-encoding` 등) 미복사
-- 이 저장소에는 이번 작업과 무관한 기존 미커밋 변경(토큰 이름 변경 API 등)도 있다.
 
 ### 원복
-모델 전환 기능만 끄려면 `config.toml`에서 `[models.aliases]` 블록을 지우고 `launchctl kickstart -k gui/501/ai.mlx.server`를 실행한다(별칭이 없으면 현재 모델만 쓴다). 이전 바이너리는 `~/.mlx-server/bin/mlx-swapper.bak-premulti-20261225-131148`, 이전 설정은 `config.toml.bak-pre-glimmer-20261225-130524`다.
+모델 전환 기능만 끄려면 `config.toml`에서 `[models.aliases]` 블록을 지우고 데몬을 재시작한다(예: `launchctl kickstart -k gui/$(id -u)/ai.mlx.server`). 별칭이 없으면 현재 모델만 쓴다.
 
 ## 7. 이번 작업에서 겪은 문제 (참고)
 
