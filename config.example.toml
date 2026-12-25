@@ -32,7 +32,10 @@ qwen4_path = "~/.mlx-models/Qwen4-35B-A3B-oQ4e-mtp"
 
 # Multi-model routing: a request whose "model" matches an alias key (or a model directory name),
 # case-insensitive, makes the swapper load that model first. Unregistered names keep using the
-# currently loaded model. Switching waits for in-flight responses to finish, then reloads
+# currently loaded model. The default id "qwen4-35b-a3b" always routes to main_path
+# (unless you register it as an alias yourself). An alias whose path does not exist is
+# warned about at startup, excluded from /v1/models, and requests for it fail with 500
+# without unloading the current model. Switching waits for in-flight responses to finish, then reloads
 # (~20-60s). Per-model oMLX options (DFlash, sampling) live in <base>/omlx/model_settings.json.
 # [models.aliases]
 # qwen4 = "~/.mlx-models/Qwen4-35B-A3B-oQ4e-mtp"

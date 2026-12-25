@@ -223,15 +223,51 @@ fn detect_explicit_backend_from_model(_model: &str) -> Option<&'static str> {
     None
 }
 
+/// 스왑 대상 경로가 실제로 존재하는지 검증한다 (B2).
+/// TRELLIS의 `validate_trellis_paths`와 같은 패턴: 메인 모델을 내리기 전에
+/// 호출해야 설정 오류(존재하지 않는 별칭 경로 등)로 멀쩡한 현재 모델을
+/// 죽이지 않는다. `target_desc`는 에러 메시지가 가리킬 대상 설명이다
+/// (예: "model alias 'bad' (check [models.aliases] in config.toml)").
+fn validate_model_target(
+    target_desc: &str,
+    requested_model_path: &std::path::Path,
+) -> Result<(), (StatusCode, String)> {
+    if requested_model_path.exists() {
+        return Ok(());
+    }
+    Err((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!(
+            "{target_desc} points to a path that does not exist: {}; current model left running",
+            requested_model_path.display()
+        ),
+    ))
+}
+
 /// 요청에 필요한 메인 모델을 보장한다(필요 시 스왑). 별도 태스크로 실행되므로
 /// 클라이언트가 중간에 연결을 끊어도 모델 교체가 중단되지 않는다.
 async fn ensure_main_model(
     state: AppState,
     requested_model_path: PathBuf,
+    target_desc: String,
     backend: &'static str,
     py_bin: PathBuf,
     mtp_opt: Option<PathBuf>,
 ) -> Result<(), (StatusCode, String)> {
+    // B2: 스왑이 필요한 경우에만, 그리고 swap_lock을 잡거나 TRELLIS/ComfyUI/
+    // 현재 메인 모델 중 무엇도 내리기 전에 대상 경로를 검증한다.
+    // 잘못된 별칭 요청이 건강한 현재 모델을 매번 내리는 스래싱 방지.
+    {
+        let active = state.last_active_model.lock().await;
+        let current_main = state.current_main_model.lock().await;
+        let current_backend = state.current_main_backend.lock().await;
+        let needs_swap = *active != "main"
+            || *current_main != requested_model_path
+            || *current_backend != backend;
+        if needs_swap {
+            validate_model_target(&target_desc, &requested_model_path)?;
+        }
+    }
     state.swap_waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _lock = state.swap_lock.lock().await;
     state.swap_waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -265,6 +301,8 @@ async fn ensure_main_model(
                     "model swap deferred: another request is still generating (waited 300s)".to_string(),
                 ));
             }
+            // 대기 중 경로가 사라졌을 수 있다. 내리기 직전 재검증(B2).
+            validate_model_target(&target_desc, &requested_model_path)?;
             state.process_mgr.stop_main().await;
         }
         state
@@ -300,12 +338,23 @@ const DEFAULT_MAIN_MODEL_ID: &str = "qwen4-35b-a3b";
 
 /// `/v1/models`에 광고할 모델 ID 목록 (기본 ID + 별칭 키, 중복 제거).
 /// 광고 목록과 라우팅이 같은 기준을 쓰도록 한곳에서 도출한다.
+/// 경로가 존재하지 않는 별칭/기본 모델은 광고하지 않는다(B2) — 광고된
+/// ID로 요청하면 반드시 그 모델로 스왑될 수 있어야 하기 때문이다.
 fn advertised_model_ids(config: &Config) -> Vec<String> {
-    let mut ids: Vec<String> = vec![DEFAULT_MAIN_MODEL_ID.to_string()];
-    for (k, _) in &config.model_aliases {
-        if !ids.contains(k) {
-            ids.push(k.clone());
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_if_routable = |id: &str| {
+        if ids.iter().any(|existing| existing == id) {
+            return;
         }
+        if let Some(path) = resolve_model_alias(config, id) {
+            if path.exists() {
+                ids.push(id.to_string());
+            }
+        }
+    };
+    push_if_routable(DEFAULT_MAIN_MODEL_ID);
+    for (k, _) in &config.model_aliases {
+        push_if_routable(k);
     }
     ids
 }
@@ -319,19 +368,17 @@ fn resolve_model_alias(config: &Config, requested: &str) -> Option<PathBuf> {
     if want.is_empty() {
         return None;
     }
-    let alias_match = config
-        .model_aliases
-        .iter()
-        .find(|(k, p)| {
-            *k == want
-                || p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.to_lowercase() == want)
-                    .unwrap_or(false)
-        })
-        .map(|(_, p)| p.clone());
-    if alias_match.is_some() {
-        return alias_match;
+    // 명시적 별칭 키가 디렉터리 이름보다 우선한다(B2 충돌 규칙).
+    if let Some((_, p)) = config.model_aliases.iter().find(|(k, _)| *k == want) {
+        return Some(p.clone());
+    }
+    if let Some((_, p)) = config.model_aliases.iter().find(|(_, p)| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_lowercase() == want)
+            .unwrap_or(false)
+    }) {
+        return Some(p.clone());
     }
     if want == DEFAULT_MAIN_MODEL_ID {
         return Some(config.model_main_path.clone());
@@ -1354,6 +1401,13 @@ async fn switch_main_engine_internal(
 ) -> Result<(String, &'static str), String> {
     let (py_bin, backend, draft_opt) = resolve_main_runtime(&state.config, target_backend, &target_path);
 
+    // B2와 같은 패턴: 대상 경로가 없으면 아무것도 내리지 않고 실패한다.
+    validate_model_target(
+        "main model (check [models] qwen4_path/main_path in config.toml)",
+        &target_path,
+    )
+    .map_err(|(_, e)| e)?;
+
     let _lock = state.swap_lock.lock().await;
     let mut active = state.last_active_model.lock().await;
     let mut current_main = state.current_main_model.lock().await;
@@ -1909,13 +1963,34 @@ async fn handle_main_proxy(
     };
     // 요청 model이 [models.aliases]에 등록돼 있으면 그 모델로 라우팅한다(필요 시 스왑).
     // 등록되지 않은 값/빈 값은 기존대로 현재 메인 모델을 사용한다.
-    let alias_path = if !body.is_empty() {
+    let requested_model = if !body.is_empty() {
         serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
-            .and_then(|m| resolve_model_alias(&state.config, &m))
     } else {
         None
+    };
+    let alias_path = requested_model
+        .as_deref()
+        .and_then(|m| resolve_model_alias(&state.config, m));
+    // B2: 스왑 전 검증 실패 시 에러가 실제 원인(별칭 vs main_path)을 가리키게 한다.
+    let target_desc = match (&requested_model, &alias_path) {
+        (Some(m), Some(_)) => {
+            let want = m.trim().to_lowercase();
+            let is_alias = state.config.model_aliases.iter().any(|(k, p)| {
+                *k == want
+                    || p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_lowercase() == want)
+                        .unwrap_or(false)
+            });
+            if is_alias {
+                format!("model alias '{m}' (check [models.aliases] in config.toml)")
+            } else {
+                "main model (check [models] main_path in config.toml)".to_string()
+            }
+        }
+        _ => "main model (check [models] main_path in config.toml)".to_string(),
     };
     let requested_model_path = match alias_path {
         Some(p) => p,
@@ -1944,7 +2019,15 @@ async fn handle_main_proxy(
         let task_py = py_bin.to_path_buf();
         let task_mtp = mtp_opt.map(|p| p.to_path_buf());
         let handle = tokio::spawn(async move {
-            let r = ensure_main_model(task_state, task_path, backend, task_py, task_mtp).await;
+            let r = ensure_main_model(
+                task_state,
+                task_path,
+                target_desc,
+                backend,
+                task_py,
+                task_mtp,
+            )
+            .await;
             (permit, r)
         });
         match handle.await {
@@ -2822,31 +2905,103 @@ mod http_tests {
     /// 현재 모델이 glimmer일 때 조용히 glimmer로 서빙되면 안 된다.
     #[test]
     fn test_advertised_default_model_id_resolves_to_main_path() {
+        let root = std::env::temp_dir().join(format!(
+            "mlx-alias-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let qwen = root.join("Qwen4-35B-A3B-oQ4e-mtp");
+        let glimmer = root.join("Muse-Glimmer-1.5-30B-oQ4e");
+        std::fs::create_dir_all(&qwen).unwrap();
+        std::fs::create_dir_all(&glimmer).unwrap();
+
         let mut conf = Config::from_env();
-        conf.model_main_path = PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp");
+        conf.model_main_path = qwen.clone();
         conf.model_aliases = vec![
-            ("qwen4".to_string(), PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp")),
-            ("glimmer".to_string(), PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e")),
+            ("qwen4".to_string(), qwen.clone()),
+            ("glimmer".to_string(), glimmer.clone()),
         ];
         assert_eq!(
             resolve_model_alias(&conf, "qwen4-35b-a3b"),
-            Some(PathBuf::from("/m/Qwen4-35B-A3B-oQ4e-mtp"))
+            Some(qwen.clone())
         );
         // 광고 목록의 모든 id는 resolve 가능해야 한다 (광고-라우팅 계약).
-        for id in advertised_model_ids(&conf) {
+        let advertised = advertised_model_ids(&conf);
+        assert!(advertised.contains(&"qwen4-35b-a3b".to_string()));
+        for id in &advertised {
             assert!(
-                resolve_model_alias(&conf, &id).is_some(),
+                resolve_model_alias(&conf, id).is_some(),
                 "advertised id {id} must resolve"
             );
         }
         // 사용자가 기본 ID를 별칭으로 직접 등록한 경우 그 등록이 우선한다.
-        conf.model_aliases.push((
-            "qwen4-35b-a3b".to_string(),
-            PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp"),
-        ));
+        let qwen_oq3h = root.join("Qwen4-35B-A3B-oQ3h-mtp");
+        std::fs::create_dir_all(&qwen_oq3h).unwrap();
+        conf.model_aliases
+            .push(("qwen4-35b-a3b".to_string(), qwen_oq3h.clone()));
         assert_eq!(
             resolve_model_alias(&conf, "qwen4-35b-a3b"),
-            Some(PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp"))
+            Some(qwen_oq3h)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// B2: 존재하지 않는 별칭 경로는 /v1/models에 광고되지 않고,
+    /// 별칭 키가 다른 모델 디렉터리 이름과 충돌하면 명시적 키가 이긴다.
+    #[test]
+    fn test_bad_alias_not_advertised_and_key_wins_collision() {
+        let mut conf = Config::from_env();
+        conf.model_main_path = PathBuf::from("/nonexistent-main/Qwen");
+        conf.model_aliases = vec![
+            ("bad".to_string(), PathBuf::from("/nonexistent/DoesNotExist")),
+            // 키 "glimmer"가 아래 디렉터리 이름 "glimmer"와 충돌
+            ("glimmer".to_string(), PathBuf::from("/m/GlimmerReal")),
+            ("other".to_string(), PathBuf::from("/m/glimmer")),
+        ];
+        let advertised = advertised_model_ids(&conf);
+        assert!(
+            !advertised.contains(&"bad".to_string()),
+            "nonexistent alias must not be advertised: {advertised:?}"
+        );
+        assert_eq!(
+            resolve_model_alias(&conf, "glimmer"),
+            Some(PathBuf::from("/m/GlimmerReal")),
+            "explicit alias key must win over directory-name match"
+        );
+    }
+
+    /// B2: 존재하지 않는 별칭 경로로 스왑을 시도하면 500으로 실패하되
+    /// 현재 모델 상태(active/current)는 건드리지 않는다.
+    #[tokio::test]
+    async fn test_ensure_main_model_bad_alias_leaves_current_model() {
+        let mut state = setup_test_app();
+        state.config.api_keys = Vec::new();
+        let current = PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e");
+        *state.current_main_model.lock().await = current.clone();
+        *state.last_active_model.lock().await = "main".to_string();
+
+        let err = ensure_main_model(
+            state.clone(),
+            PathBuf::from("/nonexistent/DoesNotExist"),
+            "model alias 'bad' (check [models.aliases] in config.toml)".to_string(),
+            "omlx",
+            PathBuf::from("/nonexistent/omlx"),
+            None,
+        )
+        .await
+        .expect_err("bad alias path must fail before swapping");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.1.contains("model alias 'bad'"), "error must point at the alias: {}", err.1);
+        assert!(err.1.contains("[models.aliases]"), "{}", err.1);
+        // 현재 모델 무손상 + swap_waiters 누수 없음
+        assert_eq!(*state.current_main_model.lock().await, current);
+        assert_eq!(*state.last_active_model.lock().await, "main");
+        assert_eq!(
+            state.swap_waiters.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 
