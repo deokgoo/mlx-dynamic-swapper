@@ -1222,6 +1222,13 @@ async fn issue_token(
         .name
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("key-{}", std::process::id()));
+    if let Err(e) = tokens::validate_token_name(name.trim()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": e })),
+        )
+            .into_response();
+    }
 
     // 1) 락 안에서 메모리 변경 + 스냅샷/경로 확보
     let (result, snapshot, prev, path) = {
@@ -1330,10 +1337,10 @@ async fn rename_token(
     Json(req): Json<RenameTokenRequest>,
 ) -> axum::response::Response {
     let name = req.name.trim();
-    if name.is_empty() {
+    if let Err(e) = tokens::validate_token_name(name) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "status": "error", "message": "name must not be empty" })),
+            Json(json!({ "status": "error", "message": e })),
         )
             .into_response();
     }
@@ -2592,6 +2599,54 @@ mod http_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 토큰 이름 상한(128자): 발급/rename 모두 초과 시 400, 경계값은 허용.
+    #[tokio::test]
+    async fn test_token_name_length_cap() {
+        let (state, path) = state_with_temp_store();
+        let app = create_main_router(state);
+        let too_long = "a".repeat(tokens::MAX_TOKEN_NAME_LEN + 1);
+
+        let resp = app
+            .clone()
+            .oneshot(control_post(
+                "/v1/system/tokens",
+                &json!({ "name": too_long }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "overlong issue name");
+
+        let resp = app
+            .clone()
+            .oneshot(control_post("/v1/system/tokens", r#"{"name":"tmp"}"#))
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let id = v["meta"]["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                &json!({ "name": too_long }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "overlong rename");
+
+        let at_cap = "b".repeat(tokens::MAX_TOKEN_NAME_LEN);
+        let resp = app
+            .oneshot(control_patch(
+                &format!("/v1/system/tokens/{id}"),
+                &json!({ "name": at_cap }).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "name at cap must be allowed");
         let _ = std::fs::remove_file(&path);
     }
 

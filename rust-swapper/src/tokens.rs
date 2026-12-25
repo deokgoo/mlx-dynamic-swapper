@@ -31,6 +31,24 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
+/// 토큰 표시 이름 최대 길이 (문자 수 기준). 발급/rename 공통 상한.
+pub const MAX_TOKEN_NAME_LEN: usize = 128;
+
+/// 토큰 이름 검증. trim 후 비어 있거나 상한을 넘으면 Err.
+/// 핸들러(400)와 스토어(방어선)가 같은 기준을 쓴다.
+pub fn validate_token_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("name must not be empty".to_string());
+    }
+    if trimmed.chars().count() > MAX_TOKEN_NAME_LEN {
+        return Err(format!(
+            "name must be at most {MAX_TOKEN_NAME_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// 토큰 메타데이터 (평문 키는 저장하지 않음)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenMeta {
@@ -179,6 +197,7 @@ impl TokenStore {
     /// 디스크 쓰기는 하지 않는다 — 핸들러가 락 밖에서 `save_to()`로 저장하고,
     /// 실패 시 `restore(prev)`로 롤백해야 한다.
     pub fn issue(&mut self, name: &str) -> Result<(TokenMetaPublic, String), String> {
+        validate_token_name(name)?;
         if self.load_failed {
             return Err("token store load failed — issue disabled (fail-closed)".into());
         }
@@ -222,6 +241,7 @@ impl TokenStore {
     /// 키(해시)는 절대 변경하지 않는다 — 표시 이름만.
     /// 디스크 쓰기는 하지 않는다 — 핸들러가 락 밖에서 저장 + 실패 시 롤백.
     pub fn rename(&mut self, id: &str, new_name: &str) -> Result<bool, String> {
+        validate_token_name(new_name)?;
         if self.load_failed {
             return Err("token store load failed — rename disabled (fail-closed)".into());
         }
