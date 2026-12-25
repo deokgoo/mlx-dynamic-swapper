@@ -57,6 +57,10 @@ impl ApiKeyValue {
 pub struct ModelsSection {
     pub main_path: Option<String>,
     pub qwen4_path: Option<String>,
+    /// 요청 `model` 값 → 모델 디렉터리 경로. 요청이 이 별칭 중 하나면 해당 모델로 스왑한다.
+    /// 예: [models.aliases]  glimmer = "~/.mlx-models/Muse-Glimmer-1.5-30B-oQ4e"
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -113,6 +117,8 @@ pub struct Config {
     pub main_backend: String,
     pub model_main_path: PathBuf,
     pub model_qwen4_path: PathBuf,
+    /// 소문자 별칭 → 모델 경로 (요청 model 기반 라우팅)
+    pub model_aliases: Vec<(String, PathBuf)>,
 
     pub port_main_internal: u16,
 
@@ -329,6 +335,13 @@ impl Config {
             .or_else(|| mdl.main_path.map(|p| expand_tilde(&p, &home_path)))
             .unwrap_or_else(|| model_qwen4_path.clone());
 
+        let model_aliases: Vec<(String, PathBuf)> = mdl
+            .aliases
+            .iter()
+            .map(|(k, v)| (k.trim().to_lowercase(), expand_tilde(v, &home_path)))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+
         // 3. Ports
         let port_main_internal = std::env::var("PORT_MAIN_INTERNAL")
             .ok()
@@ -493,6 +506,7 @@ impl Config {
             main_backend,
             model_main_path,
             model_qwen4_path,
+            model_aliases,
             port_main_internal,
             proxy_port_main,
             comfy_python_bin,

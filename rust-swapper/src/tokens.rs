@@ -218,6 +218,20 @@ impl TokenStore {
         Ok(self.tokens.len() != before)
     }
 
+    /// [메모리 전용] 토큰 이름 변경. 찾을 없으면 Ok(false).
+    /// 키(해시)는 절대 변경하지 않는다 — 표시 이름만.
+    /// 디스크 쓰기는 하지 않는다 — 핸들러가 락 밖에서 저장 + 실패 시 롤백.
+    pub fn rename(&mut self, id: &str, new_name: &str) -> Result<bool, String> {
+        if self.load_failed {
+            return Err("token store load failed — rename disabled (fail-closed)".into());
+        }
+        if let Some(t) = self.tokens.iter_mut().find(|t| t.id == id) {
+            t.name = new_name.to_string();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// 키 검증 — 메모리 전용. 성공 시 `last_used_at`을 메모리에서 갱신만 하고
     /// 디스크에는 쓰지 않는다 (요청마다 디스크 I/O 금지).
     ///

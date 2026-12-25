@@ -13,6 +13,7 @@ import {
   listTokens,
   openUrl,
   restartSwapper,
+  renameToken,
   revokeToken,
   setIdle,
   startTrellis,
@@ -40,7 +41,7 @@ export default function App() {
       setPlugins(d.plugins);
       setError(null);
     } catch {
-      setError("데몬에 연결할 수 없습니다");
+      setError("Cannot connect to daemon");
     }
   }, []);
 
@@ -107,6 +108,9 @@ export default function App() {
   const [newKeyName, setNewKeyName] = useState("");
   const [issuedKey, setIssuedKey] = useState<string | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
+  // Inline rename: id of the token being renamed + its draft value.
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
 
   // --- Idle auto-unload ---
   const [idle, setIdleState] = useState<IdleState | null>(null);
@@ -140,9 +144,9 @@ export default function App() {
   };
 
   const fmtIdleTimeout = (secs: number) => {
-    if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}시간`;
-    if (secs >= 60) return `${Math.round(secs / 60)}분`;
-    return `${secs}초`;
+    if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`;
+    if (secs >= 60) return `${Math.round(secs / 60)}min`;
+    return `${secs}s`;
   };
 
   const refreshTokens = useCallback(async () => {
@@ -153,9 +157,21 @@ export default function App() {
     }
   }, []);
 
+  // Fetch on mount (so the card shows an accurate count) and whenever the
+  // modal is opened.
   useEffect(() => {
-    if (tokensOpen) refreshTokens();
+    refreshTokens();
   }, [tokensOpen, refreshTokens]);
+
+  // Escape closes the modal.
+  useEffect(() => {
+    if (!tokensOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTokensOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tokensOpen]);
 
   const handleIssue = async () => {
     if (tokenBusy) return;
@@ -187,8 +203,35 @@ export default function App() {
     }
   };
 
+  const startRename = (t: TokenMeta) => {
+    setRenamingId(t.id);
+    setRenameValue(t.name);
+  };
+
+  const cancelRename = () => {
+    setRenamingId(null);
+    setRenameValue("");
+  };
+
+  const handleRename = async (id: string) => {
+    if (tokenBusy) return;
+    const name = renameValue.trim();
+    if (!name) return;
+    setTokenBusy(true);
+    try {
+      await renameToken(id, name);
+      cancelRename();
+      await refreshTokens();
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
   const fmtDate = (secs: number) =>
-    new Date(secs * 1000).toLocaleDateString("ko-KR", {
+    new Date(secs * 1000).toLocaleDateString("en-US", {
       month: "short",
       day: "numeric",
     });
@@ -204,7 +247,7 @@ export default function App() {
           <span className={`dot ${online ? "dot-on" : "dot-off"}`} />
           <span className="title">mlx-swapper</span>
         </div>
-        <button className="close-btn" onClick={() => hidePopup()} aria-label="닫기">
+        <button className="close-btn" onClick={() => hidePopup()} aria-label="Close">
           ✕
         </button>
       </header>
@@ -212,7 +255,7 @@ export default function App() {
       {error && <div className="error">{error}</div>}
 
       <section className="card">
-        <div className="card-label">활성 모델</div>
+        <div className="card-label">Active Model</div>
         <div className="model-name">{dash?.active_model || "--"}</div>
         <div className="model-meta">
           {dash?.daemon_pid ? (
@@ -236,8 +279,8 @@ export default function App() {
               disabled={!online || trellisBusy !== null}
             >
               {trellisBusy === "starting"
-                ? "⏳ LLM 스왑 & TRELLIS 기동 중..."
-                : "🧊 TRELLIS.2 3D 열기 (스왑+웹)"}
+                ? "⏳ Swapping LLM & starting TRELLIS..."
+                : "🧊 Open TRELLIS.2 3D (swap + web)"}
             </button>
           ) : (
             <>
@@ -247,7 +290,7 @@ export default function App() {
                 onClick={() => openUrl(dash.trellis_url || "http://127.0.0.1:7860")}
                 disabled={trellisBusy !== null}
               >
-                🌐 3D Web 열기
+                🌐 Open 3D Web
               </button>
               <button
                 className="restart-btn"
@@ -255,7 +298,7 @@ export default function App() {
                 onClick={handleStopTrellis}
                 disabled={trellisBusy !== null}
               >
-                {trellisBusy === "stopping" ? "⏳ LLM 복원 중..." : "🤖 LLM으로 복귀"}
+                {trellisBusy === "stopping" ? "⏳ Restoring LLM..." : "🤖 Back to LLM"}
               </button>
             </>
           )}
@@ -264,7 +307,7 @@ export default function App() {
 
       <section className="card">
         <div className="card-row">
-          <span className="card-label">메모리</span>
+          <span className="card-label">Memory</span>
           <span className={`pressure pressure-${pressure}`}>{pressure}</span>
         </div>
         <div className="mem-bar">
@@ -281,7 +324,7 @@ export default function App() {
       </section>
 
       <section className="card">
-        <div className="card-label">토큰 통계</div>
+        <div className="card-label">Token Stats</div>
         <div className="stats-grid">
           <div className="stat">
             <div className="stat-value">{fmt(dash?.tokens_in ?? 0)}</div>
@@ -305,12 +348,12 @@ export default function App() {
       <section className="card">
         <div className="card-row">
           <div className="plugin-info">
-            <div className="card-label">유휴 자동 언로드</div>
+            <div className="card-label">Idle Auto-Unload</div>
             <div className="plugin-desc">
               {idle
                 ? idle.enable
-                  ? `${fmtIdleTimeout(idle.timeout_secs)} 미사용 시 모델 종료 · 요청 시 자동 재기동`
-                  : `꺼짐 — 켜면 ${fmtIdleTimeout(idle.timeout_secs)} 미사용 시 모델 종료`
+                  ? `Unloads model after ${fmtIdleTimeout(idle.timeout_secs)} idle · auto-restarts on request`
+                  : `Off — when on, unloads model after ${fmtIdleTimeout(idle.timeout_secs)} idle`
                 : "--"}
             </div>
           </div>
@@ -318,7 +361,7 @@ export default function App() {
             className={`switch ${idle?.enable ? "switch-on" : ""} ${idleBusy ? "switch-busy" : ""}`}
             onClick={handleIdleToggle}
             disabled={idleBusy || !idle}
-            aria-label="유휴 자동 언로드"
+            aria-label="Idle auto-unload"
           >
             <span className="switch-knob" />
           </button>
@@ -326,7 +369,7 @@ export default function App() {
       </section>
 
       <section className="card">
-        <div className="card-label">플러그인</div>
+        <div className="card-label">Plugins</div>
         <div className="plugin-list">
           {(Object.keys(PLUGIN_LABELS) as (keyof PluginStates)[]).map((name) => (
             <div className="plugin-row" key={name}>
@@ -349,61 +392,13 @@ export default function App() {
         </div>
       </section>
 
-      <section className="card">
-        <div className="card-row card-clickable" onClick={() => setTokensOpen(!tokensOpen)}>
-          <span className="card-label">API 키</span>
-          <span className="card-hint">{tokensOpen ? "접기 ▲" : `펼치기 ▼ (${tokens.length}개)`}</span>
+      <section className="card card-clickable" onClick={() => setTokensOpen(true)}>
+        <div className="card-row">
+          <span className="card-label">API Keys</span>
+          <span className="card-hint">
+            {tokens.length > 0 ? `${tokens.length} issued` : "None issued"} · Manage ›
+          </span>
         </div>
-        {tokensOpen && (
-          <div className="token-section">
-            {issuedKey && (
-              <div className="issued-key">
-                <div className="issued-key-label">
-                  새 키가 발급되었습니다. 이 키는 다시 표시되지 않습니다:
-                </div>
-                <code className="issued-key-value">{issuedKey}</code>
-                <button className="small-btn" onClick={() => setIssuedKey(null)}>
-                  확인
-                </button>
-              </div>
-            )}
-            {tokens.length === 0 && !issuedKey && (
-              <div className="token-empty">
-                발급된 키가 없습니다. 프록시 인증이 비활성 상태입니다.
-              </div>
-            )}
-            {tokens.map((t) => (
-              <div className="token-row" key={t.id}>
-                <div className="token-info">
-                  <div className="token-name">{t.name}</div>
-                  <div className="token-meta">
-                    {t.key_prefix}… · {fmtDate(t.created_at)} 발급
-                    {t.last_used_at ? ` · ${fmtDate(t.last_used_at)} 사용` : " · 미사용"}
-                  </div>
-                </div>
-                <button
-                  className="small-btn danger"
-                  onClick={() => handleRevoke(t.id)}
-                  disabled={tokenBusy}
-                >
-                  폐기
-                </button>
-              </div>
-            ))}
-            <div className="token-issue-row">
-              <input
-                className="token-input"
-                placeholder="키 이름 (예: claude-code)"
-                value={newKeyName}
-                onChange={(e) => setNewKeyName(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleIssue()}
-              />
-              <button className="small-btn" onClick={handleIssue} disabled={tokenBusy}>
-                발급
-              </button>
-            </div>
-          </div>
-        )}
       </section>
 
       <footer className="footer">
@@ -411,6 +406,108 @@ export default function App() {
           Restart Daemon
         </button>
       </footer>
+
+      {tokensOpen && (
+        <div className="modal-overlay" onClick={() => setTokensOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span className="modal-title">API Keys</span>
+              <button
+                className="close-btn"
+                onClick={() => setTokensOpen(false)}
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="modal-body">
+              {issuedKey && (
+                <div className="issued-key">
+                  <div className="issued-key-label">
+                    A new key has been issued. It will not be shown again:
+                  </div>
+                  <code className="issued-key-value">{issuedKey}</code>
+                  <button className="small-btn" onClick={() => setIssuedKey(null)}>
+                    OK
+                  </button>
+                </div>
+              )}
+              {tokens.length === 0 && !issuedKey && (
+                <div className="token-empty">
+                  No keys issued. Proxy auth is disabled.
+                </div>
+              )}
+              {tokens.map((t) => (
+                <div className="token-row" key={t.id}>
+                  <div className="token-info">
+                    {renamingId === t.id ? (
+                      <div className="token-rename-row">
+                        <input
+                          className="token-input"
+                          autoFocus
+                          value={renameValue}
+                          onChange={(e) => setRenameValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleRename(t.id);
+                            if (e.key === "Escape") cancelRename();
+                          }}
+                        />
+                        <button
+                          className="small-btn"
+                          onClick={() => handleRename(t.id)}
+                          disabled={tokenBusy || !renameValue.trim()}
+                        >
+                          Save
+                        </button>
+                        <button className="small-btn" onClick={cancelRename} disabled={tokenBusy}>
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="token-name">{t.name}</div>
+                    )}
+                    <div className="token-meta">
+                      {t.key_prefix}… · issued {fmtDate(t.created_at)}
+                      {t.last_used_at ? ` · used ${fmtDate(t.last_used_at)}` : " · unused"}
+                    </div>
+                  </div>
+                  {renamingId === t.id ? null : (
+                    <>
+                      <button
+                        className="small-btn"
+                        onClick={() => startRename(t)}
+                        disabled={tokenBusy}
+                        aria-label={`Rename ${t.name}`}
+                      >
+                        Rename
+                      </button>
+                      <button
+                        className="small-btn danger"
+                        onClick={() => handleRevoke(t.id)}
+                        disabled={tokenBusy}
+                      >
+                        Revoke
+                      </button>
+                    </>
+                  )}
+                </div>
+              ))}
+              <div className="token-issue-row">
+                <input
+                  className="token-input"
+                  placeholder="Key name (e.g. claude-code)"
+                  value={newKeyName}
+                  onChange={(e) => setNewKeyName(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleIssue()}
+                />
+                <button className="small-btn" onClick={handleIssue} disabled={tokenBusy}>
+                  Issue
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

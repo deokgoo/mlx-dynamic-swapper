@@ -161,6 +161,14 @@ pub async fn forward_request_with_usage(
     .await
 }
 
+/// 프록시가 그대로 전달하면 안 되는 연결 단위(hop-by-hop) 헤더인지.
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "transfer-encoding" | "connection" | "keep-alive" | "te" | "trailer" | "upgrade" | "proxy-connection"
+    )
+}
+
 async fn forward_inner(
     client: &Client,
     method: Method,
@@ -214,6 +222,11 @@ async fn forward_inner(
     let mut response_builder = Response::builder().status(status);
 
     for (k, v) in upstream_resp.headers().iter() {
+        // 연결 단위(hop-by-hop) 헤더는 복사하지 않는다. 특히 transfer-encoding: chunked를
+        // 버퍼링한 본문에 그대로 붙이면 hyper가 응답을 쓰지 못하고 연결을 닫는다.
+        if is_hop_by_hop(k.as_str()) {
+            continue;
+        }
         if let Ok(name) = HeaderName::from_bytes(k.as_str().as_bytes()) {
             response_builder = response_builder.header(name, v.clone());
         }
@@ -236,6 +249,7 @@ async fn forward_inner(
     let upstream_headers: Vec<(HeaderName, reqwest::header::HeaderValue)> = upstream_resp
         .headers()
         .iter()
+        .filter(|(k, _)| !is_hop_by_hop(k.as_str()))
         .filter_map(|(k, v)| {
             HeaderName::from_bytes(k.as_str().as_bytes()).ok().map(|n| (n, v.clone()))
         })
