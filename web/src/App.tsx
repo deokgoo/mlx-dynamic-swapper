@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { throwForApiError } from './api';
 import {
   Cpu,
   Layers,
@@ -149,6 +150,7 @@ export default function App() {
 
   // 모델 즉시 스왑 요청
   const handleSwitchModel = async (modelId: string) => {
+    setActionResult(null);
     setActionLoading(`switch-${modelId}`);
     addLog('swap', `🔄 Model switch requested: ${modelId}`);
     try {
@@ -157,16 +159,13 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelId }),
       });
+      await throwForApiError(res);
       const data = await res.json();
-      if (res.ok) {
-        addLog('success', `✔ Model swapped successfully to ${data.model}`);
-        setActionResult(`Swapped to ${data.model}`);
-      } else {
-        addLog('warn', `Model switch error: ${data.message || 'Failed'}`);
-      }
+      addLog('success', `✔ Model swapped successfully to ${data.model}`);
+      setActionResult(`Swapped to ${data.model}`);
       fetchStats();
-    } catch (err: any) {
-      addLog('warn', `Switch request failed: ${err.message}`);
+    } catch (err) {
+      addLog('warn', `Model switch error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setActionLoading(null);
     }
@@ -177,15 +176,17 @@ export default function App() {
     const isLocked = stats?.is_locked;
     const targetUrl = isLocked ? '/v1/swap/unlock' : '/v1/swap/lock';
     const actionName = isLocked ? 'Unlock' : 'Lock';
+    setActionResult(null);
     setActionLoading(actionName);
     try {
       const res = await fetch(targetUrl, { method: 'POST' });
+      await throwForApiError(res);
       const json = await res.json();
       addLog('swap', `Swap Lock state changed: ${JSON.stringify(json)}`);
       setActionResult(`${actionName} completed`);
       fetchStats();
-    } catch (err: any) {
-      addLog('warn', `Swap lock error: ${err.message}`);
+    } catch (err) {
+      addLog('warn', `Swap lock error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setActionLoading(null);
     }
@@ -196,6 +197,7 @@ export default function App() {
     if (!confirm('Run ComfyUI test workflow? The main LLM will be safely paused to yield Metal VRAM.')) {
       return;
     }
+    setActionResult(null);
     setActionLoading('comfy');
     addLog('swap', '🎨 ComfyUI On-demand Swap: Stopping LLM -> Launching ComfyUI');
     try {
@@ -207,16 +209,13 @@ export default function App() {
           prompt: 'A cute futuristic cybernetic robot on an Apple Silicon Mac Studio desk, neon aesthetic',
         }),
       });
+      await throwForApiError(res);
       const data = await res.json();
-      if (res.ok) {
-        addLog('success', `✔ ComfyUI run finished! Saved image: ${data.images?.join(', ') || 'Complete'}`);
-        setActionResult('ComfyUI workflow finished successfully!');
-      } else {
-        addLog('warn', `ComfyUI run error: ${data.error || 'Failed'}`);
-      }
+      addLog('success', `✔ ComfyUI run finished! Saved image: ${data.images?.join(', ') || 'Complete'}`);
+      setActionResult('ComfyUI workflow finished successfully!');
       fetchStats();
-    } catch (err: any) {
-      addLog('warn', `ComfyUI network error: ${err.message}`);
+    } catch (err) {
+      addLog('warn', `ComfyUI run error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setActionLoading(null);
     }
@@ -224,6 +223,7 @@ export default function App() {
 
   // TRELLIS.2 3D Web UI 스왑 기동 (LLM 중지 + 프리로드 + 웹 자동 오픈)
   const handleTrellisStart = async () => {
+    setActionResult(null);
     setActionLoading('trellis-start');
     addLog('swap', '🧊 TRELLIS.2 3D Swap: Stopping LLM -> Launching Web UI & preloading 512');
     try {
@@ -232,18 +232,15 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
+      await throwForApiError(res);
       const data = await res.json();
-      if (res.ok) {
-        const url = data.url || 'http://127.0.0.1:7860';
-        addLog('success', `✔ TRELLIS.2 ready at ${url} (preloading ${data.preload || '512'})`);
-        setActionResult(`TRELLIS.2 ready: ${url}`);
-        window.open(url, '_blank', 'noopener,noreferrer');
-      } else {
-        addLog('warn', `TRELLIS.2 start error: ${data.message || JSON.stringify(data)}`);
-      }
+      const url = data.url || 'http://127.0.0.1:7860';
+      addLog('success', `✔ TRELLIS.2 ready at ${url} (preloading ${data.preload || '512'})`);
+      setActionResult(`TRELLIS.2 ready: ${url}`);
+      window.open(url, '_blank', 'noopener,noreferrer');
       fetchStats();
-    } catch (err: any) {
-      addLog('warn', `TRELLIS.2 network error: ${err.message}`);
+    } catch (err) {
+      addLog('warn', `TRELLIS.2 start error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setActionLoading(null);
     }
@@ -251,6 +248,7 @@ export default function App() {
 
   // TRELLIS.2 종료 및 메인 LLM 복원
   const handleTrellisStop = async () => {
+    setActionResult(null);
     setActionLoading('trellis-stop');
     addLog('swap', '🤖 Stopping TRELLIS.2 -> Restoring Main LLM...');
     try {
@@ -259,16 +257,13 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
-      const data = await res.json();
-      if (res.ok) {
-        addLog('success', '✔ Returned to Main LLM (TRELLIS VRAM 100% freed)');
-        setActionResult('Restored Main LLM');
-      } else {
-        addLog('warn', `TRELLIS.2 stop error: ${data.message || JSON.stringify(data)}`);
-      }
+      await throwForApiError(res);
+      await res.json();
+      addLog('success', '✔ Returned to Main LLM (TRELLIS VRAM 100% freed)');
+      setActionResult('Restored Main LLM');
       fetchStats();
-    } catch (err: any) {
-      addLog('warn', `TRELLIS.2 stop network error: ${err.message}`);
+    } catch (err) {
+      addLog('warn', `TRELLIS.2 stop error: ${err instanceof Error ? err.message : 'Request failed'}`);
     } finally {
       setActionLoading(null);
     }
