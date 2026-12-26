@@ -512,7 +512,7 @@ impl Config {
             .ok()
             .map(PathBuf::from)
             .or_else(|| pts.web_dist_dir.map(|p| expand_tilde(&p, &home_path)))
-            .unwrap_or_else(|| home_path.join("Documents/develop/mlx-dynamic-swapper/web/dist"));
+            .unwrap_or_else(|| home_path.join(".mlx-server/web/dist"));
 
         // 6. CJK Soft Penalty (oMLX 패치 모듈 제어)
         let cjk_penalty_enabled = std::env::var("CJK_PENALTY_ENABLE")
