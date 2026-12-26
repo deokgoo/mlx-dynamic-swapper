@@ -136,13 +136,21 @@ where
 /// 응답 본문에서 OpenAI 호환 `usage` 필드를 파싱해 콜백으로 보고합니다.
 /// - SSE 스트리밍: `data: {...}` 라인별 파싱 (마지막 청크의 usage 포착)
 /// - 논스트리밍 JSON: 본문 전체 파싱
+/// 업스트림으로 보낼 본문. JSON은 파이프라인 가공을 거친 값,
+/// 그 외(멀티파트 등 비-JSON)는 원본 바이트 그대로 전달한다(#18).
+#[derive(Clone)]
+pub enum ForwardBody {
+    Json(Value),
+    Raw(Bytes),
+}
+
 pub async fn forward_request_with_usage(
     client: &Client,
     method: Method,
     uri_path: &str,
     target_port: u16,
     headers: HeaderMap,
-    payload: Option<Value>,
+    payload: Option<ForwardBody>,
     permit: Option<OwnedSemaphorePermit>,
     on_usage: impl Fn(u64, u64) + Send + 'static,
     on_complete: impl FnOnce() + Send + 'static,
@@ -175,7 +183,7 @@ async fn forward_inner(
     uri_path: &str,
     target_port: u16,
     headers: HeaderMap,
-    payload: Option<Value>,
+    payload: Option<ForwardBody>,
     permit: Option<OwnedSemaphorePermit>,
     on_usage: Option<Box<dyn Fn(u64, u64) + Send + 'static>>,
     on_complete: Option<Box<dyn FnOnce() + Send + 'static>>,
@@ -194,8 +202,14 @@ async fn forward_inner(
         }
     }
 
-    if let Some(json_body) = payload {
-        req_builder = req_builder.json(&json_body);
+    match payload {
+        Some(ForwardBody::Json(json_body)) => {
+            req_builder = req_builder.json(&json_body);
+        }
+        Some(ForwardBody::Raw(raw)) => {
+            req_builder = req_builder.body(raw);
+        }
+        None => {}
     }
 
     // ⏱ 총합 타임아웃 제거: 접속/읽기 타임아웃은 Client 레벨에서 세분화 관리
@@ -459,5 +473,52 @@ mod tests {
     fn test_extract_usage_ignores_zero_usage() {
         let body = br#"{"usage":{"prompt_tokens":0,"completion_tokens":0}}"#;
         assert_eq!(extract_usage(body), None);
+    }
+
+    /// #10 + #18: 쿼리 문자열과 비-JSON 본문이 업스트림까지 그대로 간다.
+    #[tokio::test]
+    async fn test_forward_preserves_query_and_raw_body() {
+        use axum::routing::any;
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Option<(String, Bytes)>>> = Arc::new(Mutex::new(None));
+        let captured_cb = captured.clone();
+        let app = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            any(move |uri: axum::http::Uri, body: Bytes| {
+                let captured = captured_cb.clone();
+                async move {
+                    *captured.lock().unwrap() = Some((uri.to_string(), body));
+                    axum::Json(serde_json::json!({"ok": true}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let multipart = Bytes::from_static(
+            b"--boundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nBINARY\r\n--boundary--\r\n",
+        );
+        let resp = forward_request_with_usage(
+            &Client::new(),
+            Method::POST,
+            "/v1/audio/transcriptions?language=ko&language=en&flag",
+            port,
+            HeaderMap::new(),
+            Some(ForwardBody::Raw(multipart.clone())),
+            None,
+            |_, _| {},
+            || {},
+        )
+        .await
+        .expect("forward must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let (uri, body) = captured.lock().unwrap().clone().expect("upstream hit");
+        assert_eq!(uri, "/v1/audio/transcriptions?language=ko&language=en&flag");
+        assert_eq!(body, multipart);
     }
 }
