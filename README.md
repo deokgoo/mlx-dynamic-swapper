@@ -5,8 +5,8 @@
 [![Rust](https://img.shields.io/badge/Engine-Rust%20(Axum%2BTokio)-brightgreen.svg)]()
 [![Memory Footprint](https://img.shields.io/badge/Daemon%20RSS-3~4%20MB-success.svg)]()
 
-> **Zero-OOM Dynamic Memory Swapper & AI Agent Gateway for Apple Silicon**  
-> Run massive **MLX LLMs (DeepSeek-R1 / Qwen 27B+MTP)**, **Context Compaction Models**, and **ComfyUI Image Pipelines** sequentially on a single 36GB/48GB/64GB Mac without Out-Of-Memory (OOM) crashes, powered by an ultra-lightweight **Rust native daemon (`3MB RSS`)**.
+> **A swap-aware gateway for local LLMs on Apple Silicon**  
+> A local LLM server's job is not just serving a model — it is operating one machine's unified memory as a resource shared by many agents. `mlx-dynamic-swapper` is a lightweight Rust daemon (3~4MB RSS) that sits in front of MLX/oMLX, ComfyUI, and TRELLIS and does the operating: per-client API tokens, model-alias routing, swap scheduling under memory pressure, idle unload, and agent protocol guards.
 
 [English Version](#-overview) | [한국어 버전](#-한국어-소개)
 
@@ -21,7 +21,21 @@
 | **Daemon Memory Footprint** | ~100MB - 150MB | GB scale | **✅ `3 ~ 4 MB` (Rust Axum + Tokio)** |
 | **Agent Tool-Call Self-Correction** | ❌ Raw forwarding | ❌ | **✅ Fuzzy Singular/Plural mapper & Stringified JSON unwrap** |
 | **Infinite Tool Loop Prevention** | ❌ Model gets stuck | ❌ | **✅ Dynamic `tool_choice="none"` confiscation & Anti-loop injection** |
-| **On-Demand Context Compaction** | ❌ | ❌ | **✅ Automatic background summarizer swap (Port 1235)** |
+| **Per-client tokens & fail-closed config** | ❌ No auth by default | ⚠️ Bring your own proxy | **✅ Issued tokens + config keys, broken config refuses to start** |
+| **Model-alias routing** | ⚠️ Model name only | ✅ | **✅ Alias = intent; swap happens behind one endpoint** |
+
+
+## 🧭 Concept: one machine, many agents, one memory pool
+
+Backends (oMLX, ComfyUI, TRELLIS) each assume they own the machine. They don't authenticate, they don't know about each other, and two of them resident at once is an OOM. The swapper is the layer that operates the machine on their behalf:
+
+1. **Admission** — per-client bearer tokens (plus config keys). A broken `config.toml` refuses to start instead of silently dropping auth (fail-closed).
+2. **Routing** — clients call an alias (`qwen4`, `glimmer`, …), never a path or port. The advertised `/v1/models` list always routes to what it advertises.
+3. **Scheduling** — mutual exclusion across LLM/ComfyUI/TRELLIS, swaps that wait for in-flight generations, idle auto-unload. A request for a broken alias fails without unloading the healthy model.
+4. **Guards** — tool-call correction, thinking-tag scrubbing, anti-loop protection: agent protocol normalization the backend doesn't do.
+5. **Observability** — per-token usage stats, swap count/duration (`swap_completed` log lines, `/v1/system/stats`).
+
+What it is **not**: an inference engine (that's oMLX), a generic multi-provider gateway (that's LiteLLM), or a cluster. One Mac, many agents, one memory pool.
 
 ---
 

@@ -65,6 +65,10 @@ pub struct TokenStats {
     pub tokens_out: u64,
     pub requests: u64,
     pub swaps: u64,
+    /// 스왑 소요 시간 누적/최근/최대 (ms). 스왑 비용을 숫자로 보기 위한 관측값.
+    pub swap_total_ms: u64,
+    pub swap_last_ms: u64,
+    pub swap_max_ms: u64,
 }
 
 /// Metal OOM 방지용 동시 생성(prefill+decode) 최대 개수.
@@ -268,9 +272,11 @@ async fn ensure_main_model(
             validate_model_target(&target_desc, &requested_model_path)?;
         }
     }
+    let queue_started = std::time::Instant::now();
     state.swap_waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _lock = state.swap_lock.lock().await;
     state.swap_waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let queue_ms = queue_started.elapsed().as_millis() as u64;
     if state.process_mgr.is_trellis_running().await {
         if state.process_mgr.is_trellis_busy(&state.config.log_dir).await {
             return Err((
@@ -288,6 +294,7 @@ async fn ensure_main_model(
     let mut current_backend = state.current_main_backend.lock().await;
 
     if *active != "main" || *current_main != requested_model_path || *current_backend != backend {
+        let swap_started = std::time::Instant::now();
         info!(
             "🔄 Swapping Main Model to {:?} (backend={})...",
             requested_model_path.file_name().unwrap_or_default(),
@@ -325,7 +332,12 @@ async fn ensure_main_model(
         drop(active);
         drop(current_main);
         drop(current_backend);
-        record_swap(&state).await;
+        let target_label = requested_model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main")
+            .to_string();
+        record_swap(&state, &target_label, swap_started, queue_ms).await;
     }
     Ok(())
 }
@@ -966,7 +978,15 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
             "in": token_stats.tokens_in,
             "out": token_stats.tokens_out,
             "requests": token_stats.requests,
-            "swaps": token_stats.swaps
+            "swaps": token_stats.swaps,
+            "swap_total_ms": token_stats.swap_total_ms,
+            "swap_last_ms": token_stats.swap_last_ms,
+            "swap_max_ms": token_stats.swap_max_ms,
+            "swap_avg_ms": if token_stats.swaps > 0 {
+                token_stats.swap_total_ms / token_stats.swaps
+            } else {
+                0
+            }
         },
         "plugins": plugin_states
     }))
@@ -1407,9 +1427,26 @@ async fn rename_token(
 }
 
 /// 스왑 카운트 증가
-async fn record_swap(state: &AppState) {
-    let mut stats = state.token_stats.lock().await;
-    stats.swaps += 1;
+/// 스왑 완료를 기록한다: 횟수 + 소요 시간(누적/최근/최대)과 구조화 로그 한 줄.
+/// 로그 형식: swap_completed target=<label> duration_ms=<n> queue_ms=<n>
+async fn record_swap(
+    state: &AppState,
+    target_label: &str,
+    started: std::time::Instant,
+    queue_ms: u64,
+) {
+    let duration_ms = started.elapsed().as_millis() as u64;
+    {
+        let mut stats = state.token_stats.lock().await;
+        stats.swaps += 1;
+        stats.swap_total_ms += duration_ms;
+        stats.swap_last_ms = duration_ms;
+        stats.swap_max_ms = stats.swap_max_ms.max(duration_ms);
+    }
+    info!(
+        "swap_completed target={} duration_ms={} queue_ms={}",
+        target_label, duration_ms, queue_ms
+    );
 }
 
 /// 내부 공통 엔진/모델 수동 전환 헬퍼
@@ -1749,6 +1786,7 @@ async fn handle_trellis_start(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     info!("🧊 TRELLIS.2 start requested! Swapping Main LLM out...");
+    let swap_started = std::time::Instant::now();
     state.process_mgr.stop_main().await;
     state.process_mgr.stop_comfy().await;
 
@@ -1769,7 +1807,7 @@ async fn handle_trellis_start(
                 let mut active = state.last_active_model.lock().await;
                 *active = "trellis".to_string();
             }
-            record_swap(&state).await;
+            record_swap(&state, "trellis", swap_started, 0).await;
             Ok(Json(json!({
                 "status": "running",
                 "url": url,
@@ -1820,6 +1858,7 @@ async fn handle_trellis_stop(
     let target_backend = state.current_main_backend.lock().await.clone();
     let (py_bin, backend, target_mtp) =
         resolve_main_runtime(&state.config, &target_backend, &target_main);
+    let swap_started = std::time::Instant::now();
 
     match state
         .process_mgr
@@ -1840,7 +1879,7 @@ async fn handle_trellis_stop(
                 let mut active = state.last_active_model.lock().await;
                 *active = "main".to_string();
             }
-            record_swap(&state).await;
+            record_swap(&state, "main", swap_started, 0).await;
             Ok(Json(json!({
                 "status": "stopped",
                 "active_model": "main"
