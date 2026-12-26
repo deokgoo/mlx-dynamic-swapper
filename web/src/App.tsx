@@ -89,57 +89,35 @@ export default function App() {
 
   // 실시간 시스템 상태 및 모델 목록 폴링
   const fetchStats = useCallback(async () => {
-    try {
-      const [statsRes, modelsRes] = await Promise.allSettled([
-        fetch('/v1/system/stats'),
-        fetch('/v1/system/models'),
-      ]);
+    const [statsRes, modelsRes] = await Promise.allSettled([
+      fetch('/v1/system/stats'),
+      fetch('/v1/system/models'),
+    ]);
 
-      if (statsRes.status === 'fulfilled' && statsRes.value.ok) {
-        const data: SystemStats = await statsRes.value.json();
-        setStats(data);
-        setError(null);
-      } else {
-        // Fallback to /status if /v1/system/stats isn't responding
-        const statusRes = await fetch('/status');
-        if (statusRes.ok) {
-          const statusData = await statusRes.json();
-          setStats({
-            system_memory: {
-              total_gb: 36,
-              used_gb: 19.5,
-              used_pct: 54,
-              free_pct: 46,
-              pressure_status: 'normal',
-            },
-            daemon: {
-              engine: 'Rust Native (Axum)',
-              pid: 54762,
-              ram_mb: 4,
-              uptime_secs: 3600,
-            },
-            active_model: statusData.active_model || 'main',
-            main_running: statusData.main_running ?? true,
-            comfy_running: statusData.comfy_running ?? false,
-            trellis_running: statusData.trellis_running ?? false,
-            trellis_url: statusData.trellis_url || 'http://127.0.0.1:7860',
-            is_locked: false,
-          });
-        }
-      }
-
-      if (modelsRes.status === 'fulfilled' && modelsRes.value.ok) {
-        const mData = await modelsRes.value.json();
-        if (mData.models) {
-          setModels(mData.models);
-          setActiveMainModel(mData.active_main || '');
-        }
-      }
-    } catch (err: any) {
-      setError(err.message || 'Server communication failed');
-    } finally {
-      setLoading(false);
+    if (statsRes.status === 'fulfilled' && statsRes.value.ok) {
+      const data: SystemStats = await statsRes.value.json();
+      setStats(data);
+      setError(null);
+    } else {
+      // No fabricated fallback: keep the last known stats (if any) and
+      // surface the failure instead of inventing memory/daemon numbers.
+      const reason =
+        statsRes.status === 'rejected'
+          ? statsRes.reason instanceof Error
+            ? statsRes.reason.message
+            : 'Network error'
+          : `HTTP ${statsRes.value.status}`;
+      setError(`Daemon stats unavailable (${reason})`);
     }
+
+    if (modelsRes.status === 'fulfilled' && modelsRes.value.ok) {
+      const mData = await modelsRes.value.json();
+      if (mData.models) {
+        setModels(mData.models);
+        setActiveMainModel(mData.active_main || '');
+      }
+    }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -276,9 +254,9 @@ export default function App() {
     setTimeout(() => setCopiedEndpoint(false), 2000);
   };
 
-  const memPct = stats?.system_memory.used_pct ?? 55;
-  const memUsedGb = stats?.system_memory.used_gb ?? 19.8;
-  const memTotalGb = stats?.system_memory.total_gb ?? 36.0;
+  const memPct = stats?.system_memory.used_pct ?? null;
+  const memUsedGb = stats?.system_memory.used_gb ?? null;
+  const memTotalGb = stats?.system_memory.total_gb ?? null;
 
   const isMainActive = stats?.active_model === 'main';
   const isComfyActive = stats?.comfy_running || stats?.active_model === 'comfyui';
@@ -309,10 +287,10 @@ export default function App() {
               <h1 style={{ fontSize: '1.5rem', fontWeight: 700, letterSpacing: '-0.02em' }}>
                 MLX Dynamic Swapper
               </h1>
-              <span className="badge badge-active">Apple Silicon ({memTotalGb.toFixed(0)}GB)</span>
+              <span className="badge badge-active">Apple Silicon{memTotalGb !== null ? ` (${memTotalGb.toFixed(0)}GB)` : ''}</span>
               <span className="badge badge-online">
                 <span className="pulse-dot pulse-green"></span>
-                {stats?.daemon.engine || 'Rust Native'}
+                {stats?.daemon.engine || 'Daemon offline'}
               </span>
             </div>
             <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem', marginTop: '2px' }}>
@@ -332,10 +310,28 @@ export default function App() {
           </button>
           <div style={{ textAlign: 'right', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
             <div>Daemon PID: <code>{stats?.daemon.pid || '-'}</code></div>
-            <div>Daemon RSS: <strong style={{ color: '#34d399' }}>{stats?.daemon.ram_mb || 4} MB</strong></div>
+            <div>Daemon RSS: <strong style={{ color: '#34d399' }}>{stats?.daemon.ram_mb ?? '-'} MB</strong></div>
           </div>
         </div>
       </header>
+
+      {error && (
+        <div
+          role="alert"
+          style={{
+            padding: '12px 16px',
+            marginBottom: '20px',
+            borderRadius: '10px',
+            background: 'rgba(239, 68, 68, 0.08)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#fca5a5',
+            fontSize: '0.875rem',
+          }}
+        >
+          {error}
+          {stats ? ' — showing last known values.' : ' — no data yet.'}
+        </div>
+      )}
 
       {/* ── Quick Connect Banner (OpenAI URL Copy) ────────────────── */}
       <div
@@ -388,24 +384,38 @@ export default function App() {
             </div>
             <span
               className={`badge ${
-                memPct < 75 ? 'badge-online' : memPct < 90 ? 'badge-warning' : 'badge-locked'
+                memPct === null
+                  ? 'badge-locked'
+                  : memPct < 75
+                    ? 'badge-online'
+                    : memPct < 90
+                      ? 'badge-warning'
+                      : 'badge-locked'
               }`}
             >
               <span
                 className={`pulse-dot ${
-                  memPct < 75 ? 'pulse-green' : memPct < 90 ? 'pulse-amber' : 'pulse-amber'
+                  memPct !== null && memPct < 75 ? 'pulse-green' : 'pulse-amber'
                 }`}
               ></span>
-              {memPct < 75 ? 'Optimal (< 75% Green)' : memPct < 90 ? 'Warning' : 'Critical (Near Swap)'}
+              {memPct === null
+                ? 'No data'
+                : memPct < 75
+                  ? 'Optimal (< 75% Green)'
+                  : memPct < 90
+                    ? 'Warning'
+                    : 'Critical (Near Swap)'}
             </span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px', marginBottom: '12px' }}>
             <span style={{ fontSize: '2.5rem', fontWeight: 700, letterSpacing: '-0.03em', color: '#f8fafc' }}>
-              {memPct}%
+              {memPct === null ? '—' : `${memPct}%`}
             </span>
             <span style={{ color: 'var(--text-secondary)', fontSize: '1.1rem' }}>
-              ({memUsedGb.toFixed(1)} GB / {memTotalGb.toFixed(1)} GB)
+              {memUsedGb === null || memTotalGb === null
+                ? '(no data)'
+                : `(${memUsedGb.toFixed(1)} GB / ${memTotalGb.toFixed(1)} GB)`}
             </span>
             <span style={{ marginLeft: 'auto', fontSize: '0.85rem', color: '#34d399' }}>
               Zero Disk Swap • Metal VRAM Protected
@@ -426,13 +436,13 @@ export default function App() {
             <div
               className="progress-fill"
               style={{
-                width: `${memPct}%`,
+                width: `${memPct ?? 0}%`,
                 height: '100%',
                 background:
-                  memPct < 75
+                  memPct === null || memPct < 75
                     ? 'linear-gradient(90deg, #10b981 0%, #38bdf8 100%)'
                     : 'linear-gradient(90deg, #f59e0b 0%, #ef4444 100%)',
-                boxShadow: memPct < 75 ? '0 0 12px rgba(56, 189, 248, 0.5)' : '0 0 12px rgba(245, 158, 11, 0.5)',
+                boxShadow: memPct === null || memPct < 75 ? '0 0 12px rgba(56, 189, 248, 0.5)' : '0 0 12px rgba(245, 158, 11, 0.5)',
               }}
             />
           </div>
@@ -456,7 +466,7 @@ export default function App() {
             </div>
             <div>
               <span style={{ color: 'var(--text-muted)' }}>Available Headroom:</span>{' '}
-              <strong style={{ color: '#f8fafc' }}>{(memTotalGb - memUsedGb).toFixed(1)} GB</strong>
+              <strong style={{ color: '#f8fafc' }}>{memTotalGb === null || memUsedGb === null ? '—' : `${(memTotalGb - memUsedGb).toFixed(1)} GB`}</strong>
             </div>
           </div>
         </div>
@@ -468,8 +478,8 @@ export default function App() {
               <Server size={20} color="var(--accent-purple)" />
               <h2 style={{ fontSize: '1.1rem', fontWeight: 600 }}>Swap Session Controls</h2>
             </div>
-            <span className={`badge ${stats?.is_locked ? 'badge-locked' : 'badge-online'}`}>
-              {stats?.is_locked ? 'Swap Locked' : 'Dynamic Swap Ready'}
+            <span className={`badge ${!stats || stats.is_locked ? 'badge-locked' : 'badge-online'}`}>
+              {!stats ? 'Status unknown' : stats.is_locked ? 'Swap Locked' : 'Dynamic Swap Ready'}
             </span>
           </div>
 
