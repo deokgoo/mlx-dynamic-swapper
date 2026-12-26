@@ -57,6 +57,11 @@ pub struct AppState {
     pub idle_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub idle_timeout_secs: Arc<std::sync::atomic::AtomicU64>,
     pub idle_check_interval_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// 데몬 기동 시각 — stats uptime_secs의 실측 기준점.
+    pub started_at: std::time::Instant,
+    /// 수동 스왑 락 대상 (예: "comfyui"). Some이면 다른 스왑 경로는
+    /// 409로 거부되고 unlock만 락을 풀 수 있다. stats is_locked의 원본.
+    pub manual_lock: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -248,6 +253,23 @@ fn validate_model_target(
     ))
 }
 
+/// 수동 락이 걸려 있으면 해당 동작을 거부할 사유를 반환한다 (순수 함수).
+fn lock_conflict(lock: &Option<String>, action: &str) -> Option<String> {
+    lock.as_ref().map(|target| {
+        format!(
+            "swap is manually locked to {target}; {action} is rejected until POST /v1/swap/unlock"
+        )
+    })
+}
+
+async fn ensure_not_locked(state: &AppState, action: &str) -> Result<(), (StatusCode, String)> {
+    let lock = state.manual_lock.lock().await;
+    match lock_conflict(&lock, action) {
+        Some(msg) => Err((StatusCode::CONFLICT, msg)),
+        None => Ok(()),
+    }
+}
+
 /// 요청에 필요한 메인 모델을 보장한다(필요 시 스왑). 별도 태스크로 실행되므로
 /// 클라이언트가 중간에 연결을 끊어도 모델 교체가 중단되지 않는다.
 async fn ensure_main_model(
@@ -258,6 +280,7 @@ async fn ensure_main_model(
     py_bin: PathBuf,
     mtp_opt: Option<PathBuf>,
 ) -> Result<(), (StatusCode, String)> {
+    ensure_not_locked(&state, "main model request").await?;
     // B2: 스왑이 필요한 경우에만, 그리고 swap_lock을 잡거나 TRELLIS/ComfyUI/
     // 현재 메인 모델 중 무엇도 내리기 전에 대상 경로를 검증한다.
     // 잘못된 별칭 요청이 건강한 현재 모델을 매번 내리는 스래싱 방지.
@@ -727,6 +750,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         idle_check_interval_secs: Arc::new(std::sync::atomic::AtomicU64::new(
             config.idle_check_interval_secs,
         )),
+        started_at: std::time::Instant::now(),
+        manual_lock: Arc::new(Mutex::new(None)),
     };
 
     // 3. 서버 시작 시 Main 모델 자동 기동
@@ -895,25 +920,23 @@ async fn get_process_rss_mb(pid: u32) -> Option<u64> {
     Some(kb / 1024)
 }
 
-async fn get_total_system_memory_gb() -> f64 {
-    if let Ok(output) = tokio::process::Command::new("sysctl")
+async fn get_total_system_memory_gb() -> Option<f64> {
+    let output = tokio::process::Command::new("sysctl")
         .arg("-n")
         .arg("hw.memsize")
         .output()
         .await
-    {
-        let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if let Ok(bytes) = out_str.parse::<u64>() {
-            let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            return (gb * 10.0).round() / 10.0;
-        }
-    }
-    36.0
+        .ok()?;
+    let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let bytes = out_str.parse::<u64>().ok()?;
+    let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    Some((gb * 10.0).round() / 10.0)
 }
 
 /// [System Stats] GPU/RAM 상태 + 모델 포트 상태 + 활성 모델 + 토큰 통계
 async fn system_stats_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let mut free_pct = 46.0;
+    // 측정 실패 시 가짜 기본값 대신 null로 보고한다.
+    let mut free_pct: Option<f64> = None;
     if let Ok(output) = tokio::process::Command::new("memory_pressure").output().await {
         let out_str = String::from_utf8_lossy(&output.stdout);
         for line in out_str.lines() {
@@ -921,25 +944,28 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
                 if let Some(pct_str) = line.split(':').nth(1) {
                     let clean_str = pct_str.trim().trim_end_matches('%');
                     if let Ok(v) = clean_str.parse::<f64>() {
-                        free_pct = v;
+                        free_pct = Some(v);
                     }
                 }
             }
         }
     }
-    let used_pct = (100.0 - free_pct).round();
+    let used_pct = free_pct.map(|f| (100.0 - f).round());
     let total_gb = get_total_system_memory_gb().await;
-    let used_gb = ((used_pct / 100.0) * total_gb * 10.0).round() / 10.0;
-    let pressure_status = if used_pct < 75.0 {
-        "normal"
-    } else if used_pct < 90.0 {
-        "warn"
-    } else {
-        "critical"
+    let used_gb = match (used_pct, total_gb) {
+        (Some(pct), Some(total)) => Some(((pct / 100.0) * total * 10.0).round() / 10.0),
+        _ => None,
+    };
+    let pressure_status = match used_pct {
+        None => "unknown",
+        Some(pct) if pct < 75.0 => "normal",
+        Some(pct) if pct < 90.0 => "warn",
+        Some(_) => "critical",
     };
 
     let pid = std::process::id();
-    let ram_mb = get_process_rss_mb(pid).await.unwrap_or(4);
+    let ram_mb = get_process_rss_mb(pid).await;
+    let manual_lock = state.manual_lock.lock().await.clone();
 
     let main_running = state.process_mgr.is_main_running().await;
     let comfy_running = state.process_mgr.is_comfy_running().await;
@@ -953,22 +979,23 @@ async fn system_stats_handler(State(state): State<AppState>) -> impl IntoRespons
         "system_memory": {
             "total_gb": total_gb,
             "used_gb": used_gb,
-            "used_pct": used_pct as u64,
-            "free_pct": free_pct.round() as u64,
+            "used_pct": used_pct.map(|v| v as u64),
+            "free_pct": free_pct.map(|v| v.round() as u64),
             "pressure_status": pressure_status
         },
         "daemon": {
             "engine": "Rust Native (Axum)",
             "pid": pid,
             "ram_mb": ram_mb,
-            "uptime_secs": 3600
+            "uptime_secs": state.started_at.elapsed().as_secs()
         },
         "active_model": active,
         "main_running": main_running,
         "comfy_running": comfy_running,
         "trellis_running": trellis_running,
         "trellis_url": trellis_url,
-        "is_locked": false,
+        "is_locked": manual_lock.is_some(),
+        "locked_target": manual_lock,
         "idle": {
             "enable": state.idle_enabled.load(std::sync::atomic::Ordering::Relaxed),
             "timeout_secs": state.idle_timeout_secs.load(std::sync::atomic::Ordering::Relaxed),
@@ -1457,6 +1484,9 @@ async fn switch_main_engine_internal(
 ) -> Result<(String, &'static str), String> {
     let (py_bin, backend, draft_opt) = resolve_main_runtime(&state.config, target_backend, &target_path);
 
+    ensure_not_locked(state, "manual model switch")
+        .await
+        .map_err(|(_, e)| e)?;
     // B2와 같은 패턴: 대상 경로가 없으면 아무것도 내리지 않고 실패한다.
     validate_model_target(
         "main model (check [models] qwen4_path/main_path in config.toml)",
@@ -1659,6 +1689,7 @@ async fn handle_comfy_run(
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    ensure_not_locked(&state, "ComfyUI run").await?;
     let _lock = state.swap_lock.lock().await;
     // 생성 중이면 메인 모델을 내리지 않는다 (상호배제 + 생성 보호).
     if generation_in_progress(&state) {
@@ -1756,6 +1787,7 @@ async fn handle_trellis_start(
         .to_string();
     let url = format!("http://127.0.0.1:{}", state.config.trellis_port);
 
+    ensure_not_locked(&state, "TRELLIS start").await?;
     let _lock = state.swap_lock.lock().await;
     if state.process_mgr.is_trellis_running().await {
         // 요청한 preload가 아니라 실제 기동에 적용된 값을 보고한다.
@@ -1848,6 +1880,7 @@ async fn handle_trellis_start(
 async fn handle_trellis_stop(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    ensure_not_locked(&state, "TRELLIS stop").await?;
     let _lock = state.swap_lock.lock().await;
     info!("🤖 Returning from TRELLIS.2 to Main LLM...");
     state.process_mgr.stop_trellis().await;
@@ -1896,8 +1929,16 @@ async fn handle_trellis_stop(
 }
 
 /// 외부 스크립트용 수동 스왑 락 (`POST /v1/swap/lock`)
-async fn handle_swap_lock(State(state): State<AppState>) -> impl IntoResponse {
+/// ComfyUI로 스왑하고 manual_lock을 걸어, unlock 전까지 다른 스왑 경로
+/// (메인 프록시/모델 전환/ComfyUI run/TRELLIS)를 409로 거부한다.
+/// ComfyUI 기동 실패 시 락을 걸지 않고 500으로 보고한다.
+async fn handle_swap_lock(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
     let _lock = state.swap_lock.lock().await;
+    if generation_in_progress(&state) {
+        return Err(generation_busy_conflict());
+    }
     // TRELLIS를 내리지 않고 ComfyUI를 올리면 공존한다.
     state.process_mgr.stop_trellis().await;
     state.process_mgr.stop_main().await;
@@ -1913,18 +1954,29 @@ async fn handle_swap_lock(State(state): State<AppState>) -> impl IntoResponse {
         )
         .await;
 
-    let mut active = state.last_active_model.lock().await;
-    *active = if start_res.is_ok() {
-        "comfyui".to_string()
-    } else {
-        "none".to_string()
-    };
-
-    Json(json!({"status": "locked", "target": "comfyui"}))
+    match start_res {
+        Ok(()) => {
+            *state.last_active_model.lock().await = "comfyui".to_string();
+            *state.manual_lock.lock().await = Some("comfyui".to_string());
+            Ok(Json(json!({"status": "locked", "target": "comfyui"})))
+        }
+        Err(e) => {
+            *state.last_active_model.lock().await = "none".to_string();
+            *state.manual_lock.lock().await = None;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("swap lock failed: ComfyUI did not start: {e}"),
+            ))
+        }
+    }
 }
 
-/// 외부 스크립트용 수동 스왑 언락 (`POST /v1/swap/unlock`)
-async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse {
+/// 수동 스왑 언락 (`POST /v1/swap/unlock`): 락을 풀고 메인 LLM을 복원한다.
+/// 복원 실패 시에도 락은 해제된 상태로 500을 보고한다 (다음 프록시
+/// 요청이 재기동을 시도할 수 있게).
+async fn handle_swap_unlock(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
     let _lock = state.swap_lock.lock().await;
     state.process_mgr.stop_comfy().await;
     // TRELLIS를 내리지 않고 main을 올리면 공존한다.
@@ -1932,7 +1984,8 @@ async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse 
 
     let target_main = state.current_main_model.lock().await.clone();
     let target_backend = state.current_main_backend.lock().await.clone();
-    let (py_bin, backend, target_mtp) = resolve_main_runtime(&state.config, &target_backend, &target_main);
+    let (py_bin, backend, target_mtp) =
+        resolve_main_runtime(&state.config, &target_backend, &target_main);
 
     let start_res = state
         .process_mgr
@@ -1948,14 +2001,20 @@ async fn handle_swap_unlock(State(state): State<AppState>) -> impl IntoResponse 
         )
         .await;
 
-    let mut active = state.last_active_model.lock().await;
-    *active = if start_res.is_ok() {
-        "main".to_string()
-    } else {
-        "none".to_string()
-    };
-
-    Json(json!({"status": "unlocked", "active_model": "main"}))
+    *state.manual_lock.lock().await = None;
+    match start_res {
+        Ok(()) => {
+            *state.last_active_model.lock().await = "main".to_string();
+            Ok(Json(json!({"status": "unlocked", "active_model": "main"})))
+        }
+        Err(e) => {
+            *state.last_active_model.lock().await = "none".to_string();
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("swap unlock failed: main model did not start: {e}"),
+            ))
+        }
+    }
 }
 
 /// Port 1234 메인 프록시 요청 처리기
@@ -2253,6 +2312,8 @@ mod http_tests {
             idle_check_interval_secs: Arc::new(std::sync::atomic::AtomicU64::new(
                 conf.idle_check_interval_secs,
             )),
+            started_at: std::time::Instant::now(),
+            manual_lock: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2275,6 +2336,56 @@ mod http_tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn test_stats_reports_real_lock_and_uptime() {
+        let state = setup_test_app();
+        *state.manual_lock.lock().await = Some("comfyui".to_string());
+        let app = create_main_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/system/stats")
+                    .header(HOST, "localhost:1234")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["is_locked"], true);
+        assert_eq!(json["locked_target"], "comfyui");
+        // 실측 uptime: 방금 만든 state라 3600 같은 고정값이 아니어야 한다.
+        assert!(json["daemon"]["uptime_secs"].as_u64().unwrap() < 60);
+    }
+
+    #[tokio::test]
+    async fn test_locked_swap_paths_return_409() {
+        let state = setup_test_app();
+        *state.manual_lock.lock().await = Some("comfyui".to_string());
+        let app = create_main_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/trellis/start")
+                    .header(HOST, "localhost:1234")
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -3423,5 +3534,23 @@ mod http_tests {
             .unwrap();
         assert!(resp.status().is_success());
         assert!(resp.headers().contains_key(ACAO));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::lock_conflict;
+
+    #[test]
+    fn no_lock_no_conflict() {
+        assert!(lock_conflict(&None, "main model request").is_none());
+    }
+
+    #[test]
+    fn locked_reports_target_and_unlock_path() {
+        let msg = lock_conflict(&Some("comfyui".to_string()), "TRELLIS start").unwrap();
+        assert!(msg.contains("locked to comfyui"));
+        assert!(msg.contains("TRELLIS start"));
+        assert!(msg.contains("/v1/swap/unlock"));
     }
 }

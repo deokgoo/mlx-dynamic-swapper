@@ -22,16 +22,17 @@ import {
 
 interface SystemStats {
   system_memory: {
-    total_gb: number;
-    used_gb: number;
-    used_pct: number;
-    free_pct: number;
-    pressure_status: 'normal' | 'warn' | 'critical';
+    // 측정 실패 시 데몬이 null로 보고한다 (가짜 기본값 없음).
+    total_gb: number | null;
+    used_gb: number | null;
+    used_pct: number | null;
+    free_pct: number | null;
+    pressure_status: 'normal' | 'warn' | 'critical' | 'unknown';
   };
   daemon: {
     engine: string;
     pid: number;
-    ram_mb: number;
+    ram_mb: number | null;
     uptime_secs: number;
   };
   active_model: string;
@@ -40,6 +41,7 @@ interface SystemStats {
   trellis_running?: boolean;
   trellis_url?: string;
   is_locked?: boolean;
+  locked_target?: string | null;
 }
 
 interface ModelItem {
