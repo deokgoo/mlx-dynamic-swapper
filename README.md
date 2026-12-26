@@ -114,19 +114,15 @@ Edit `~/.mlx-server/config.toml` to customize your local models:
 ```toml
 [server]
 proxy_port_main = 1234       # OpenAI compatible port
-proxy_port_compact = 1235    # Context compaction port
 prefill_step_size = "1024"   # Optimized for Apple Silicon memory bandwidth
 
 [models]
 # Main LLM (e.g. DeepSeek-R1-Distill-Qwen, Qwen 2.5/3.8, Llama-3)
 main_path = "~/.mlx-models/DeepSeek-R1-Distill-Qwen-14B-4bit"
 
-# Optional MTP (Multi-Token Prediction) speculative decoding
-# qwen_path = "~/.mlx-models/Qwen3.8-27B-4bit"
-# mtp_path  = "~/.mlx-models/Qwen3.8-27B-MTP-4bit"
-
-# Ultra-light auxiliary model for summarization
-compact_path = "~/.mlx-models/gemma-4-26b-a4b-it-4bit"
+# Optional aliases: requests naming an alias swap that model in first
+# [models.aliases]
+# glimmer = "~/.mlx-models/Muse-Glimmer-1.5-30B-oQ4e"
 
 [comfyui]
 python_bin = "~/ComfyUI/.venv/bin/python3"
