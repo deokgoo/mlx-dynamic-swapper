@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TomlConfig {
     pub server: Option<ServerSection>,
     pub models: Option<ModelsSection>,
@@ -18,6 +19,7 @@ pub struct TomlConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ServerSection {
     pub proxy_port_main: Option<u16>,
     pub port_main_internal: Option<u16>,
@@ -54,6 +56,7 @@ impl ApiKeyValue {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ModelsSection {
     pub main_path: Option<String>,
     pub qwen4_path: Option<String>,
@@ -64,6 +67,7 @@ pub struct ModelsSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ComfySection {
     pub python_bin: Option<String>,
     pub main_py: Option<String>,
@@ -74,6 +78,7 @@ pub struct ComfySection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TrellisSection {
     pub bin: Option<String>,
     pub work_dir: Option<String>,
@@ -82,8 +87,13 @@ pub struct TrellisSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PathsSection {
     pub python_bin: Option<String>,
+    /// config.example.toml에 있는 항목. 현재 데몬이 직접 쓰지 않지만
+    /// deny_unknown_fields 때문에 스키마에는 있어야 한다.
+    #[allow(dead_code)]
+    pub dspark_python_bin: Option<String>,
     pub omlx_bin: Option<String>,
     pub log_dir: Option<String>,
     pub web_dist_dir: Option<String>,
@@ -94,6 +104,7 @@ pub struct PathsSection {
 /// - mode: "multi"(한자 2연속+가나만 penalty, 일본어 유지) | "all"(모든 한자+가나 penalty)
 /// - delta: 페널티 강도(음수 float, 기본 -5.0)
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CjkPenaltySection {
     pub enable: Option<bool>,
     pub mode: Option<String>,
@@ -104,6 +115,7 @@ pub struct CjkPenaltySection {
 /// 종료해 Metal VRAM을 반환한다. 다음 프록시 요청이 들어오면 자동으로 재기동된다.
 /// 런타임에는 GET/POST /v1/system/idle(데스크톱 앱 토글)로 즉시 변경 가능하다.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdleSection {
     pub enable: Option<bool>,
     pub timeout_secs: Option<u64>,
@@ -313,53 +325,57 @@ fn expand_tilde(path_str: &str, home: &Path) -> PathBuf {
     }
 }
 
+/// config.toml 후보를 순서대로 찾는다. 파일이 있는데 읽거나 파싱하지
+/// 못하면 에러다(fail-closed): 오타 하나로 전체 설정이 버려지면
+/// [server] api_key까지 사라져 프록시 인증이 조용히 꺼지기 때문이다.
+/// 명시적으로 지정된 경로(MLX_CONFIG_PATH)가 없으면 그것도 에러다.
+/// 후보가 하나도 없으면 기본값으로 기동한다(로컬 전용 사용).
+/// 알 수 없는 키도 파싱 에러다(deny_unknown_fields): api_kye 같은
+/// 오타가 조용히 무시되는 것도 같은 fail-open이다.
+pub fn load_toml_config(candidates: &[(PathBuf, bool)]) -> Result<TomlConfig, String> {
+    for (candidate, required) in candidates {
+        if !candidate.exists() {
+            if *required {
+                return Err(format!(
+                    "config file specified by MLX_CONFIG_PATH does not exist: {}",
+                    candidate.display()
+                ));
+            }
+            continue;
+        }
+        let content = std::fs::read_to_string(candidate).map_err(|e| {
+            format!("failed to read config {}: {e}", candidate.display())
+        })?;
+        let parsed = toml::from_str::<TomlConfig>(&content).map_err(|e| {
+            format!(
+                "failed to parse config {}: {e}\n                 Refusing to start: ignoring the file would silently drop                  [server] api_key and disable proxy auth. Fix the config and restart.",
+                candidate.display()
+            )
+        })?;
+        info!("📄 Loaded configuration from {:?}", candidate);
+        return Ok(parsed);
+    }
+    Ok(TomlConfig::default())
+}
+
 impl Config {
     /// Load configuration with priority:
     /// 1. Environment variables (highest priority)
     /// 2. `config.toml` (from $MLX_CONFIG_PATH, ~/.mlx-server/config.toml, or ./config.toml)
     /// 3. Sensible defaults based on $HOME
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let home_path = PathBuf::from(&home);
 
-        // Find optional config.toml
-        let config_candidates = vec![
-            std::env::var("MLX_CONFIG_PATH").ok().map(PathBuf::from),
-            Some(home_path.join(".mlx-server/config.toml")),
-            Some(PathBuf::from("./config.toml")),
-        ];
-
-        let mut toml_cfg = TomlConfig::default();
-        for candidate in config_candidates.into_iter().flatten() {
-            if candidate.exists() {
-                match std::fs::read_to_string(&candidate) {
-                    Ok(content) => match toml::from_str::<TomlConfig>(&content) {
-                        Ok(parsed) => {
-                            info!("📄 Loaded configuration from {:?}", candidate);
-                            toml_cfg = parsed;
-                            break;
-                        }
-                        Err(e) => {
-                            // 오타 하나로 전체 설정이 버려진다. 특히 [server]
-                            // api_key까지 사라지면 인증이 조용히 꺼지므로
-                            // 반드시 크게 경고한다 (fail-closed 전환은 별도 결정).
-                            warn!("********************************************************");
-                            warn!("* 🚨 WARNING: failed to parse config {:?}: {}", candidate, e);
-                            warn!("* 🚨 The ENTIRE config file is being IGNORED, including");
-                            warn!("* 🚨 [server] api_key — proxy auth may be DISABLED.");
-                            warn!("* 🚨 Fix the config file and restart the daemon.");
-                            warn!("********************************************************");
-                        }
-                    },
-                    Err(e) => {
-                        warn!(
-                            "⚠️ Failed to read config {:?}: {} — ignoring it (api_key included)",
-                            candidate, e
-                        );
-                    }
-                }
-            }
+        // Find optional config.toml. A file that exists but cannot be
+        // read or parsed is a startup error, never silently ignored.
+        let mut config_candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if let Ok(explicit) = std::env::var("MLX_CONFIG_PATH") {
+            config_candidates.push((PathBuf::from(explicit), true));
         }
+        config_candidates.push((home_path.join(".mlx-server/config.toml"), false));
+        config_candidates.push((PathBuf::from("./config.toml"), false));
+        let toml_cfg = load_toml_config(&config_candidates)?;
 
         let srv = toml_cfg.server.unwrap_or_default();
         let mdl = toml_cfg.models.unwrap_or_default();
@@ -559,7 +575,7 @@ impl Config {
             Err(_) => srv.api_key.clone().map(|value| value.into_keys()).unwrap_or_default(),
         };
 
-        Self {
+        Ok(Self {
             python_bin,
             omlx_bin,
             main_backend,
@@ -589,14 +605,14 @@ impl Config {
             idle_timeout_secs,
             idle_check_interval_secs,
             api_keys,
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_model_aliases, parse_api_keys, parse_idle_enable_env,
+        load_toml_config, normalize_model_aliases, parse_api_keys, parse_idle_enable_env,
         validate_idle_check_interval_secs, validate_idle_timeout_secs, TomlConfig,
     };
     use std::collections::BTreeMap;
@@ -729,5 +745,51 @@ mod tests {
         // 섹션이 없으면 None (기본값은 Config::from_env에서 적용)
         let parsed: TomlConfig = toml::from_str("[server]\n").unwrap();
         assert!(parsed.idle.is_none());
+    }
+
+    fn temp_config(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "mlx-swapper-test-{}-{name}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, content).expect("write temp config");
+        path
+    }
+
+    /// fail-closed: 파일이 있는데 파싱이 깨지면 기동 에러다.
+    /// 예전에는 전체 설정이 버려져 api_key까지 사라졌다.
+    #[test]
+    fn load_toml_config_rejects_broken_file() {
+        let path = temp_config("broken", "[server\napi_key = [\"k\"]\n");
+        let err = load_toml_config(&[(path.clone(), false)])
+            .expect_err("broken config must be an error");
+        assert!(err.contains("Refusing to start"), "{err}");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// fail-closed: api_kye 같은 오타 키도 조용히 무시되지 않는다.
+    #[test]
+    fn load_toml_config_rejects_unknown_key() {
+        let path = temp_config("typo", "[server]\napi_kye = [\"k\"]\n");
+        let err = load_toml_config(&[(path.clone(), false)])
+            .expect_err("unknown key must be an error");
+        assert!(err.contains("api_kye"), "{err}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn load_toml_config_missing_optional_is_default_missing_explicit_is_error() {
+        let missing = PathBuf::from("/nonexistent/mlx-swapper-test-config.toml");
+        assert!(load_toml_config(&[(missing.clone(), false)]).is_ok());
+        assert!(load_toml_config(&[(missing, true)]).is_err());
+    }
+
+    /// 배포되는 예시 파일은 스키마와 항상 일치해야 한다.
+    #[test]
+    fn example_config_parses() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config.example.toml");
+        let parsed = load_toml_config(&[(example, true)])
+            .expect("config.example.toml must parse");
+        assert!(parsed.server.is_some());
     }
 }

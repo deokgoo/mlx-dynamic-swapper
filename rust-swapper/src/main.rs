@@ -660,8 +660,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("🚀 Initializing MLX Dynamic Swapper (Rust Native Daemon)...");
 
-    // 2. 환경 설정 로드
-    let config = Config::from_env();
+    // 2. 환경 설정 로드. config 파일이 있는데 깨졌으면 기동 거부
+    //    (fail-closed: api_key 소실로 인증이 조용히 꺼지는 것 방지).
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!("🚨 {e}");
+            return Err(e.into());
+        }
+    };
     info!("📂 Main Model: {:?}", config.model_main_path);
 
     // 2.1 CJK Soft Penalty 설정 주입 — 자식 프로세스(omlx 등)가 상속
@@ -2169,7 +2176,7 @@ mod http_tests {
     use tower::ServiceExt;
 
     fn setup_test_app() -> AppState {
-        let mut conf = Config::from_env();
+        let mut conf = Config::from_env().expect("test config must load");
         conf.api_keys = Vec::new();
         let init_backend = normalize_backend(&conf.main_backend).to_string();
         AppState {
@@ -2934,7 +2941,7 @@ mod http_tests {
     /// 모델 별칭: 별칭 키/디렉터리 이름(대소문자 무시)은 해당 경로로, 미등록·빈 값은 None.
     #[test]
     fn test_resolve_model_alias() {
-        let mut conf = Config::from_env();
+        let mut conf = Config::from_env().expect("test config must load");
         conf.model_aliases = vec![
             ("glimmer".to_string(), PathBuf::from("/m/Muse-Glimmer-1.5-30B-oQ4e")),
             ("qwen4-35b-a3b-oq3h".to_string(), PathBuf::from("/m/Qwen4-35B-A3B-oQ3h-mtp")),
@@ -2973,7 +2980,7 @@ mod http_tests {
         std::fs::create_dir_all(&qwen).unwrap();
         std::fs::create_dir_all(&glimmer).unwrap();
 
-        let mut conf = Config::from_env();
+        let mut conf = Config::from_env().expect("test config must load");
         conf.model_main_path = qwen.clone();
         conf.model_aliases = vec![
             ("qwen4".to_string(), qwen.clone()),
@@ -3008,7 +3015,7 @@ mod http_tests {
     /// 별칭 키가 다른 모델 디렉터리 이름과 충돌하면 명시적 키가 이긴다.
     #[test]
     fn test_bad_alias_not_advertised_and_key_wins_collision() {
-        let mut conf = Config::from_env();
+        let mut conf = Config::from_env().expect("test config must load");
         conf.model_main_path = PathBuf::from("/nonexistent-main/Qwen");
         conf.model_aliases = vec![
             ("bad".to_string(), PathBuf::from("/nonexistent/DoesNotExist")),
