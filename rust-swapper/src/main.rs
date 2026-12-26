@@ -727,7 +727,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conf = config.clone();
     let init_model = initial_main_model.clone();
     let init_be = initial_backend.clone();
+    // 프리워밍 동안 swap_lock을 쥔다(#14): 기동 직후 들어온 요청이
+    // 로딩 중인 모델을 self-heal로 죽이고 재시작하는 경합을 막는다.
+    // 요청은 ensure_main_model에서 이 락을 기다렸다가 이어진다.
+    let prewarm_guard = state.swap_lock.clone().lock_owned().await;
     tokio::spawn(async move {
+        let _prewarm_guard = prewarm_guard;
         let (py_bin, backend, init_draft) = resolve_main_runtime(&conf, &init_be, &init_model);
         if let Err(e) = pm
             .start_main(
@@ -2057,7 +2062,13 @@ async fn handle_main_proxy(
     };
 
     // 3. 바디 JSON 페이로드 가공 (A -> B -> C 순차 Inbound 파이프라인)
-    let path = uri.path();
+    // 쿼리 문자열까지 그대로 전달한다(#10): path만 넘기면 ?foo=bar가 사라진다.
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path())
+        .to_string();
+    let path = path.as_str();
     let mut payload = None;
     if !body.is_empty() {
         if let Ok(mut json_val) = serde_json::from_slice::<Value>(&body) {
@@ -2071,7 +2082,11 @@ async fn handle_main_proxy(
                 requested_model_path.to_string_lossy().to_string()
             };
             state.pipeline.execute(&target_model_id, &mut json_val);
-            payload = Some(json_val);
+            payload = Some(proxy::ForwardBody::Json(json_val));
+        } else {
+            // 비-JSON 본문(멀티파트 업로드 등)은 원본 그대로 전달한다(#18).
+            // 예전에는 여기서 버려져 빈 본문이 업스트림에 갔다.
+            payload = Some(proxy::ForwardBody::Raw(body.clone()));
         }
     }
 
