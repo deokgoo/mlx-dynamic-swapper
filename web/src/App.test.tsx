@@ -108,3 +108,34 @@ describe('dashboard action feedback', () => {
     expect(screen.queryByText('✔ Lock completed')).toBeNull();
   });
 });
+
+describe('dashboard stats honesty', () => {
+  it('shows an error instead of fabricated numbers when stats fail', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      if (input === '/v1/system/stats') return new Response('down', { status: 503 });
+      if (input === '/v1/system/models') return Response.json({ models: [], active_main: '' });
+      throw new Error(`Unexpected request: ${input}`);
+    });
+    render(<App />);
+
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText(/Daemon stats unavailable \(HTTP 503\)/)).toBeTruthy();
+    expect(screen.getByText('Status unknown')).toBeTruthy();
+    expect(screen.queryByText(/54762/)).toBeNull();
+    expect(screen.queryByText(/54%/)).toBeNull();
+    expect(screen.queryByText(/19\.5 GB/)).toBeNull();
+    expect(screen.queryByText('Dynamic Swap Ready')).toBeNull();
+  });
+
+  it('reports network failure without inventing a daemon', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      if (input === '/v1/system/stats') throw new Error('Connection refused');
+      if (input === '/v1/system/models') return Response.json({ models: [], active_main: '' });
+      throw new Error(`Unexpected request: ${input}`);
+    });
+    render(<App />);
+
+    expect(await screen.findByText(/Daemon stats unavailable \(Connection refused\)/)).toBeTruthy();
+    expect(screen.getByText('Daemon offline')).toBeTruthy();
+  });
+});
