@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-swapper:
+    name: rust-swapper tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-swapper
+
+      - name: Run tests
+        run: cargo test --manifest-path rust-swapper/Cargo.toml
+
+  desktop-web:
+    name: desktop web typecheck and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: desktop/web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: desktop/web
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: desktop/web
+        run: npx tsc --noEmit
+
+      - name: Build
+        working-directory: desktop/web
+        run: npm run build
+
+  desktop-tauri:
+    name: desktop tray cargo check (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: desktop/web/package-lock.json
+
+      # tauri.conf.json points frontendDist at ../web/dist, so the web
+      # bundle must exist before cargo check runs the Tauri build script.
+      - name: Build desktop web bundle
+        working-directory: desktop/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Check tray app
+        run: cargo check --manifest-path desktop/src-tauri/Cargo.toml
