@@ -299,7 +299,7 @@ async fn ensure_main_model(
     state.swap_waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _lock = state.swap_lock.lock().await;
     state.swap_waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    let queue_ms = queue_started.elapsed().as_millis() as u64;
+    let mut queue_ms = queue_started.elapsed().as_millis() as u64;
     if state.process_mgr.is_trellis_running().await {
         if state.process_mgr.is_trellis_busy(&state.config.log_dir).await {
             return Err((
@@ -317,7 +317,7 @@ async fn ensure_main_model(
     let mut current_backend = state.current_main_backend.lock().await;
 
     if *active != "main" || *current_main != requested_model_path || *current_backend != backend {
-        let swap_started = std::time::Instant::now();
+        let mut swap_started = std::time::Instant::now();
         info!(
             "🔄 Swapping Main Model to {:?} (backend={})...",
             requested_model_path.file_name().unwrap_or_default(),
@@ -333,6 +333,10 @@ async fn ensure_main_model(
             }
             // 대기 중 경로가 사라졌을 수 있다. 내리기 직전 재검증(B2).
             validate_model_target(&target_desc, &requested_model_path)?;
+            // 생성 대기는 스왑 자체가 아니라 큐 대기로 센다 (B-3):
+            // duration_ms는 내리기+올리기만, queue_ms는 락+생성 대기 전부.
+            queue_ms = queue_started.elapsed().as_millis() as u64;
+            swap_started = std::time::Instant::now();
             state.process_mgr.stop_main().await;
         }
         state
@@ -675,6 +679,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     // 0.1 penalty 서브커맨드: config.toml 갱신 + launchd 재시작 후 종료
+    // 0.1b check-config: config만 검증하고 종료 (install.sh가 재시작 전 호출)
+    if argv.get(1).map(|s| s.as_str()) == Some("check-config") {
+        return match Config::from_env() {
+            Ok(_) => {
+                println!("config OK");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("config error: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("penalty") {
         return handle_penalty(&argv[1..]).await;
     }

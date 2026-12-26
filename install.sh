@@ -91,6 +91,25 @@ else
         "$TARGET_DIR/bin/mlx-swapper-tray"
 fi
 
+# 4.5 Build and install the web dashboard. The daemon serves
+#     ~/.mlx-server/web/dist (config web_dist_dir default ./web/dist
+#     relative to the LaunchAgent working directory); without this
+#     step it keeps serving whatever stale build is lying around.
+if ! command -v npm >/dev/null 2>&1; then
+    echo "WARNING: npm not found; dashboard not rebuilt (existing dist kept)." >&2
+else
+    echo "[3.5/5] Building web dashboard..."
+    if [ -f "$SCRIPT_DIR/web/package-lock.json" ]; then
+        npm --prefix "$SCRIPT_DIR/web" ci
+    else
+        npm --prefix "$SCRIPT_DIR/web" install
+    fi
+    npm --prefix "$SCRIPT_DIR/web" run build
+    rm -rf "$TARGET_DIR/web/dist"
+    mkdir -p "$TARGET_DIR/web"
+    cp -R "$SCRIPT_DIR/web/dist" "$TARGET_DIR/web/dist"
+fi
+
 # 5. Generate and copy LaunchAgent plist (via temp file so a failed
 #    render never truncates the installed plist)
 echo "[4/5] Configuring macOS LaunchAgent..."
@@ -103,11 +122,43 @@ mv -f "$PLIST_TMP" "$PLIST_FILE"
 #    service was never loaded (first install), so don't let it abort.
 echo "[5/5] Starting service via launchctl..."
 LAUNCH_DOMAIN="gui/$(id -u)"
+
+# Validate the config with the freshly installed binary before touching
+# the running service: a broken config must fail here, loudly, not as a
+# launchd crash loop after the old daemon is already down.
+if ! "$TARGET_DIR/bin/mlx-swapper" check-config; then
+    echo "ERROR: config validation failed; service left as-is." >&2
+    echo "       Fix $TARGET_DIR/config.toml and re-run ./install.sh" >&2
+    exit 1
+fi
+
+# If the proxy port is held by a daemon launchd does not manage (e.g.
+# started by hand or another supervisor), bootstrap would crash-loop on
+# AddrInUse. Refuse with instructions instead of failing silently.
+PROXY_PORT="$(sed -n 's/^[[:space:]]*proxy_port_main[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$TARGET_DIR/config.toml" 2>/dev/null | head -1)"
+PROXY_PORT="${PROXY_PORT:-1234}"
+if ! launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
+    PORT_PID="$(lsof -nP -iTCP:"$PROXY_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+    if [ -n "$PORT_PID" ]; then
+        echo "ERROR: port $PROXY_PORT is already in use by PID $PORT_PID, and" >&2
+        echo "       $LAUNCH_LABEL is not loaded in launchd. A daemon started" >&2
+        echo "       outside launchd is running unsupervised; stop it first" >&2
+        echo "       (kill $PORT_PID), then re-run ./install.sh so launchd" >&2
+        echo "       manages the service with KeepAlive." >&2
+        exit 1
+    fi
+fi
+
 launchctl bootout "$LAUNCH_DOMAIN/$LAUNCH_LABEL" 2>/dev/null || true
-if ! launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST_FILE" 2>/dev/null; then
-    # Already loaded (e.g. bootout raced a respawn): restart in place
-    # so the freshly installed binary is the one running.
-    launchctl kickstart -k "$LAUNCH_DOMAIN/$LAUNCH_LABEL"
+if ! BOOTSTRAP_ERR="$(launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST_FILE" 2>&1)"; then
+    if launchctl print "$LAUNCH_DOMAIN/$LAUNCH_LABEL" >/dev/null 2>&1; then
+        # Already loaded (e.g. bootout raced a respawn): restart in place
+        # so the freshly installed binary is the one running.
+        launchctl kickstart -k "$LAUNCH_DOMAIN/$LAUNCH_LABEL"
+    else
+        echo "ERROR: launchctl bootstrap failed: $BOOTSTRAP_ERR" >&2
+        exit 1
+    fi
 fi
 
 echo "✔ Installation complete!"
