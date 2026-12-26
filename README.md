@@ -102,10 +102,11 @@ cd mlx-dynamic-swapper
 ./install.sh
 ```
 The installer will:
-1. Build the Rust native `mlx-swapper` daemon in release mode.
+1. Build the Rust native `mlx-swapper` daemon in release mode and install it to `~/.mlx-server/bin/` (atomically replaced and ad-hoc codesigned, so re-running the installer over a running daemon is safe).
 2. Install the `mlx` CLI to `~/.local/bin/mlx`.
 3. Create a default configuration at `~/.mlx-server/config.toml`.
-4. Register and start the macOS `LaunchAgent` daemon automatically.
+4. Build the tray app (`mlx-swapper-tray`) into `~/.mlx-server/bin/`. This needs Node.js/npm; pass `./install.sh --skip-tray` to skip it.
+5. Register and start the macOS `LaunchAgent` daemon automatically.
 
 ### 3. Configuration (`~/.mlx-server/config.toml`)
 Edit `~/.mlx-server/config.toml` to customize your local models:
